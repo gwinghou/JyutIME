@@ -1,0 +1,46 @@
+/*==============================================================================
+ * JyutIME.rc —— 资源脚本
+ *
+ *   1) 把词典 jyutping.dict.yaml 以 RCDATA 形式内嵌进 DLL(单文件部署);
+ *   2) 版本信息(只用 ASCII,避免 rc.exe 的代码页问题)。
+ *============================================================================*/
+
+#include "src/resource.h"
+#include <windows.h>
+
+// ---- 内嵌词典 ----
+IDR_DICT RCDATA "jyutping.dict.yaml"
+
+// ---- 内嵌 OpenCC 繁->简词表(词表数据在 opencc\ 文件夹里,更新后重新生成即可) ----
+IDR_OC_PHRASES RCDATA "..\\opencc\\TSPhrases.txt"
+IDR_OC_CHARS   RCDATA "..\\opencc\\TSCharacters.txt"
+
+// ---- 版本信息 ----
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_DLL
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "JyutIME"
+            VALUE "FileDescription",  "JyutIME Cantonese Jyutping Input Method"
+            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "InternalName",     "JyutIME"
+            VALUE "LegalCopyright",   "MIT License"
+            VALUE "OriginalFilename", "JyutIME.dll"
+            VALUE "ProductName",      "JyutIME"
+            VALUE "ProductVersion",   "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

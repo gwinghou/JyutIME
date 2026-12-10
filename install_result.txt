@@ -1,0 +1,6 @@
+JyutIME install  2026/12/09 ßLÈý 20:55:39.66
+Registering 64-bit JyutIME.dll ... 
+  OK 
+Registering 32-bit JyutIME.dll ... 
+  OK 
+Done. Now add "JyutIME" in Windows language settings. 

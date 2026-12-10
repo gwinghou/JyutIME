@@ -1,0 +1,945 @@
+/*==============================================================================
+ * TextService.cpp —— TSF 文本服务实现(输入法核心)
+ *
+ * 主要流程再简述一遍:
+ *   OnTestKeyDown/OnKeyDown —— 按键进来,ProcessKey() 决定吃不吃这个键,
+ *                              并更新内存里的输入状态(m_input / m_cands);
+ *   RequestFlush            —— 把"要把状态写进文档"这件事做成编辑会话请求;
+ *   FlushState              —— TSF 拿到编辑锁后回调,真正改文档:
+ *                              组合串写入/替换/结束,并刷新候选窗。
+ *============================================================================*/
+
+#include <windows.h>
+#include <msctf.h>
+
+#include <new>
+#include <thread>
+
+#include "TextService.h"
+#include "Dictionary.h"
+#include "DisplayAttribute.h"
+#include "Globals.h"
+#include "LangBarButton.h"
+#include "Memory.h"
+#include "Settings.h"
+
+/*==============================================================================
+ * 构造/析构 —— 借用全局引用计数,防止 COM 在对象存活时卸载本 DLL
+ *============================================================================*/
+CTextService::CTextService()
+{
+    DllAddRef();
+}
+
+CTextService::~CTextService()
+{
+    if (m_pComposition != nullptr)   m_pComposition->Release();
+    if (m_pCompositionCtx != nullptr) m_pCompositionCtx->Release();
+    if (m_pLangButton != nullptr)    m_pLangButton->Release();
+    if (m_pThreadMgr != nullptr)     m_pThreadMgr->Release();
+    DllRelease();
+}
+
+/*==============================================================================
+ * IUnknown
+ *============================================================================*/
+STDMETHODIMP CTextService::QueryInterface(REFIID riid, void** ppvObj)
+{
+    if (ppvObj == nullptr)
+        return E_POINTER;
+
+    if (riid == IID_IUnknown ||
+        riid == IID_ITfTextInputProcessor ||
+        riid == IID_ITfTextInputProcessorEx)
+        *ppvObj = static_cast<ITfTextInputProcessorEx*>(this);
+    else if (riid == IID_ITfKeyEventSink)
+        *ppvObj = static_cast<ITfKeyEventSink*>(this);
+    else if (riid == IID_ITfThreadMgrEventSink)
+        *ppvObj = static_cast<ITfThreadMgrEventSink*>(this);
+    else if (riid == IID_ITfCompositionSink)
+        *ppvObj = static_cast<ITfCompositionSink*>(this);
+    else if (riid == IID_ITfDisplayAttributeProvider)
+        *ppvObj = static_cast<ITfDisplayAttributeProvider*>(this);
+    else
+    {
+        *ppvObj = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    AddRef();
+    return S_OK;
+}
+
+STDMETHODIMP_(ULONG) CTextService::AddRef()
+{
+    return (ULONG)InterlockedIncrement(&m_ref);
+}
+
+STDMETHODIMP_(ULONG) CTextService::Release()
+{
+    ULONG r = (ULONG)InterlockedDecrement(&m_ref);
+    if (r == 0)
+        delete this;
+    return r;
+}
+
+/*==============================================================================
+ * ITfTextInputProcessor —— 输入法被系统激活
+ *============================================================================*/
+STDMETHODIMP CTextService::Activate(ITfThreadMgr* ptim, TfClientId tid)
+{
+    return ActivateEx(ptim, tid, 0);
+}
+
+STDMETHODIMP CTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD /*dwFlags*/)
+{
+    if (ptim == nullptr)
+        return E_INVALIDARG;
+
+    m_pThreadMgr = ptim;
+    m_pThreadMgr->AddRef();
+    m_tid = tid;
+
+    // 1) 监听线程管理器事件(焦点切换等),及时收起候选窗
+    ITfSource* pSource = nullptr;
+    if (SUCCEEDED(m_pThreadMgr->QueryInterface(IID_ITfSource, (void**)&pSource)))
+    {
+        pSource->AdviseSink(IID_ITfThreadMgrEventSink,
+                            static_cast<ITfThreadMgrEventSink*>(this),
+                            &m_dwThreadMgrCookie);
+        pSource->Release();
+    }
+
+    // 2) 向 TSF 登记:我要收按键
+    ITfKeystrokeMgr* pKeyMgr = nullptr;
+    if (SUCCEEDED(m_pThreadMgr->QueryInterface(IID_ITfKeystrokeMgr, (void**)&pKeyMgr)))
+    {
+        pKeyMgr->AdviseKeyEventSink(m_tid, this, TRUE);
+        pKeyMgr->Release();
+    }
+
+    // 3) 语言栏(状态栏)上的中/英切换按钮:图标显示"中"/"英",单击切换
+    ITfLangBarItemMgr* pLangBarMgr = nullptr;
+    if (SUCCEEDED(m_pThreadMgr->QueryInterface(IID_ITfLangBarItemMgr, (void**)&pLangBarMgr)))
+    {
+        m_pLangButton = new (std::nothrow) CLangBarButton(this);
+        if (m_pLangButton != nullptr)
+            pLangBarMgr->AddItem(m_pLangButton);
+        pLangBarMgr->Release();
+    }
+
+    // 4) 候选窗被鼠标点击时,回调上屏
+    m_wnd.SetSelectHandler([this](size_t idx) { OnCandidateClicked(idx); });
+
+    // 5) 后台线程预热词典(约 0.4 秒),避免第一次按键卡顿
+    DllAddRef();
+    std::thread([]() {
+        Dictionary::Instance().EnsureLoaded();
+        DllRelease();
+    }).detach();
+
+    return S_OK;
+}
+
+/*==============================================================================
+ * ITfTextInputProcessor —— 输入法被停用
+ *============================================================================*/
+STDMETHODIMP CTextService::Deactivate()
+    {
+    // 还有没上屏的输入?尽量取消掉,免得在文档里留下字母
+    if (m_pComposition != nullptr && m_pCompositionCtx != nullptr)
+    {
+        m_pendingOp = FlushRequest::Op::Cancel;
+        RequestFlush(m_pCompositionCtx);
+    }
+
+    // 拆掉事件监听
+    if (m_pThreadMgr != nullptr)
+    {
+        if (m_dwThreadMgrCookie != TF_INVALID_COOKIE)
+        {
+            ITfSource* pSource = nullptr;
+            if (SUCCEEDED(m_pThreadMgr->QueryInterface(IID_ITfSource, (void**)&pSource)))
+            {
+                pSource->UnadviseSink(m_dwThreadMgrCookie);
+                pSource->Release();
+            }
+            m_dwThreadMgrCookie = TF_INVALID_COOKIE;
+        }
+
+        ITfKeystrokeMgr* pKeyMgr = nullptr;
+        if (SUCCEEDED(m_pThreadMgr->QueryInterface(IID_ITfKeystrokeMgr, (void**)&pKeyMgr)))
+        {
+            pKeyMgr->UnadviseKeyEventSink(m_tid);
+            pKeyMgr->Release();
+        }
+
+        // 摘掉语言栏上的中/英按钮
+        if (m_pLangButton != nullptr)
+        {
+            ITfLangBarItemMgr* pLangBarMgr = nullptr;
+            if (SUCCEEDED(m_pThreadMgr->QueryInterface(IID_ITfLangBarItemMgr,
+                                                       (void**)&pLangBarMgr)))
+            {
+                pLangBarMgr->RemoveItem(m_pLangButton);
+                pLangBarMgr->Release();
+            }
+            m_pLangButton->Release();
+            m_pLangButton = nullptr;
+        }
+
+        m_pThreadMgr->Release();
+        m_pThreadMgr = nullptr;
+    }
+
+    ClearComposition();
+    ResetInputState();
+    m_wnd.Destroy();
+    return S_OK;
+}
+
+/*==============================================================================
+ * ITfKeyEventSink —— 按键处理
+ *
+ * TSF 的习惯是先调 OnTestKeyDown 问"要不要这个键",要的话再调 OnKeyDown。
+ * 但"不要"的键不会再进 OnKeyDown,所以 Shift 单击检测这类
+ * "即使不吃键也要记录"的逻辑,两个阶段都要做(重复调用无副作用)。
+ *============================================================================*/
+STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground)
+{
+    // 本输入法获得/失去前台输入焦点
+    if (!fForeground)
+        m_wnd.Hide();                        // 失去前台就把候选窗收起来
+    return S_OK;
+}
+
+STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOOL* pfEaten)
+{
+    if (pfEaten == nullptr)
+        return E_POINTER;
+
+    if (wParam == VK_SHIFT)
+    {
+        // 记录 Shift 按下(单击 Shift 用于切换中/英)
+        if (!m_fShiftDown)
+        {
+            m_fShiftDown      = true;
+            m_fShiftConsumed  = false;
+            m_dwShiftDownTick = GetTickCount();
+        }
+        *pfEaten = FALSE;                    // 从不吞 Shift
+        return S_OK;
+    }
+    m_fShiftConsumed = true;                 // 别的键都算"用掉了"这次 Shift
+
+    bool eaten = ProcessKey(wParam, false);  // 只询问,不改状态
+    if (m_pendingOp != FlushRequest::Op::None)
+        RequestFlush(pic);                   // 个别"不吃键也要取消输入"的情况
+
+    *pfEaten = eaten ? TRUE : FALSE;
+    return S_OK;
+}
+
+STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOOL* pfEaten)
+{
+    if (pfEaten == nullptr)
+        return E_POINTER;
+
+    if (wParam == VK_SHIFT)
+    {
+        if (!m_fShiftDown)
+        {
+            m_fShiftDown      = true;
+            m_fShiftConsumed  = false;
+            m_dwShiftDownTick = GetTickCount();
+        }
+        *pfEaten = FALSE;
+        return S_OK;
+    }
+    m_fShiftConsumed = true;
+
+    bool eaten = ProcessKey(wParam, true);   // 真正处理:改状态
+    if (m_pendingOp != FlushRequest::Op::None)
+        RequestFlush(pic);                   // 把新状态写进文档
+
+    *pfEaten = eaten ? TRUE : FALSE;
+    return S_OK;
+}
+
+STDMETHODIMP CTextService::OnTestKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* pfEaten)
+{
+    if (pfEaten == nullptr)
+        return E_POINTER;
+    *pfEaten = FALSE;
+    return S_OK;
+}
+
+STDMETHODIMP CTextService::OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM, BOOL* pfEaten)
+{
+    if (pfEaten == nullptr)
+        return E_POINTER;
+    *pfEaten = FALSE;
+
+    // 单击 Shift(按下到松开没有按过别的键)= 切换中/英
+    // OnTestKeyUp / OnKeyUp 可能都被调用,也可能只调一个;m_fShiftDown 保证只切一次
+    if (wParam == VK_SHIFT && m_fShiftDown)
+    {
+        bool toggle = !m_fShiftConsumed &&
+                      (GetTickCount() - m_dwShiftDownTick) < 400;
+        m_fShiftDown = false;
+        if (toggle)
+            ToggleEnglishMode(pic);
+    }
+    return S_OK;
+}
+
+/*==============================================================================
+ * ToggleEnglishMode —— 切换中/英文模式(Shift 单击 / 语言栏按钮 共用)
+ *============================================================================*/
+void CTextService::ToggleEnglishMode(ITfContext* pic)
+{
+    m_englishMode = !m_englishMode;
+
+    // 切到英文时,若还有没上屏的字母,直接取消
+    if (m_englishMode && !m_input.empty())
+    {
+        m_pendingOp = FlushRequest::Op::Cancel;
+        RequestFlush(pic != nullptr ? pic : m_pCompositionCtx);
+    }
+
+    // 弹个"中"/"英"小提示
+    RECT anchor = GetAnchorRect(pic != nullptr ? pic : m_pCompositionCtx, 0);
+    m_wnd.ShowToast(m_englishMode ? L"英" : L"中", anchor);
+
+    // 语言栏图标跟着换("中" <-> "英")
+    if (m_pLangButton != nullptr)
+        m_pLangButton->Refresh();
+}
+
+/*==============================================================================
+ * OnModeButtonClick —— 语言栏(状态栏)按钮被单击
+ *============================================================================*/
+void CTextService::OnModeButtonClick()
+{
+    ToggleEnglishMode(m_pCompositionCtx);
+}
+
+/*==============================================================================
+ * ShowStatusToast —— 在光标旁弹一个短暂提示(如"繁"/"简")
+ *============================================================================*/
+void CTextService::ShowStatusToast(const wchar_t* text)
+{
+    RECT anchor = GetAnchorRect(m_pCompositionCtx, 0);
+    m_wnd.ShowToast(text, anchor);
+}
+
+// 没有注册过保留键,不需要处理
+STDMETHODIMP CTextService::OnPreservedKey(ITfContext*, REFGUID, BOOL* pfEaten)
+{
+    if (pfEaten != nullptr)
+        *pfEaten = FALSE;
+    return S_OK;
+}
+
+/*==============================================================================
+ * ProcessKey —— 具体按键逻辑
+ *
+ * 参数 apply=false 只回答"要不要吃这个键";apply=true 才真正修改状态。
+ * 返回 true 表示吃掉这个键(不给应用程序)。
+ *============================================================================*/
+bool CTextService::ProcessKey(WPARAM vk, bool apply)
+{
+    const bool composing = !m_input.empty();
+
+    // ---- Ctrl/Alt + 其它键 = 应用程序快捷键:取消输入并放行 ----
+    const bool ctrlOrAlt = (GetKeyState(VK_CONTROL) < 0) || (GetKeyState(VK_MENU) < 0);
+    if (ctrlOrAlt && composing)
+    {
+        m_pendingOp = FlushRequest::Op::Cancel;
+        return false;
+    }
+
+    // ---- 英文模式:全部放行 ----
+    if (m_englishMode)
+        return false;
+
+    // ---- 字母键:开始/继续输入粤拼 ----
+    if (vk >= 'A' && vk <= 'Z')
+    {
+        if (apply)
+        {
+            m_input.push_back((wchar_t)(vk - 'A' + L'a'));
+            DoLookup();
+            m_pendingOp = FlushRequest::Op::Update;
+        }
+        return true;
+    }
+
+    // ---- 撇号键('):音节分隔符,显示但不参与匹配 ----
+    if (vk == VK_OEM_7)
+    {
+        if (!composing)
+            return false;                   // 没在输入时照常给程序
+        if (apply)
+        {
+            m_input.push_back(L'\'');
+            m_pendingOp = FlushRequest::Op::Update;
+        }
+        return true;
+    }
+
+    // ---- 还没开始输入:其它键(空格/数字/回车...)一律放行 ----
+    if (!composing)
+        return false;
+
+    // ==================== 以下是"正在输入"时的按键 ====================
+    switch (vk)
+    {
+    case VK_SPACE:                           // 空格:上屏高亮候选
+    case VK_RETURN:                          // 回车:原样上屏字母(当英文用)
+        if (apply)
+        {
+            if (vk == VK_SPACE && m_cands && !m_cands->empty())
+            {
+                m_commitText = (*m_cands)[m_sel].word;
+                LearnChoice(m_commitText);   // 记忆:记住用户选了这个词
+            }
+            else
+                m_commitText = m_input;      // 原样上屏字母,不记忆
+            m_pendingOp = FlushRequest::Op::Commit;
+        }
+        return true;
+
+    case VK_ESCAPE:                          // Esc:放弃本次输入
+        if (apply)
+            m_pendingOp = FlushRequest::Op::Cancel;
+        return true;
+
+    case VK_BACK:                            // 退格:删掉一个字母
+        if (apply)
+        {
+            m_input.pop_back();
+            if (m_input.empty())
+                m_pendingOp = FlushRequest::Op::Cancel;
+            else
+            {
+                DoLookup();
+                m_pendingOp = FlushRequest::Op::Update;
+            }
+        }
+        return true;
+
+    case VK_DOWN:                            // 下一个候选
+    case VK_TAB:
+        if (apply && m_cands && m_sel + 1 < m_cands->size())
+        {
+            ++m_sel;
+            m_pendingOp = FlushRequest::Op::Update;
+        }
+        return true;
+
+    case VK_UP:                              // 上一个候选
+        if (apply && m_sel > 0)
+        {
+            --m_sel;
+            m_pendingOp = FlushRequest::Op::Update;
+        }
+        return true;
+
+    case VK_NEXT:                            // 下一页
+    case VK_RIGHT:
+        if (apply && m_cands && !m_cands->empty())
+        {
+            const size_t pageSize = (size_t)Settings::CandidatesPerPage();
+            size_t n = m_cands->size();
+            m_sel = (m_sel + pageSize < n) ? m_sel + pageSize : n - 1;
+            m_pendingOp = FlushRequest::Op::Update;
+        }
+        return true;
+
+    case VK_PRIOR:                           // 上一页
+    case VK_LEFT:
+        if (apply)
+        {
+            const size_t pageSize = (size_t)Settings::CandidatesPerPage();
+            m_sel = (m_sel > pageSize) ? m_sel - pageSize : 0;
+            m_pendingOp = FlushRequest::Op::Update;
+        }
+        return true;
+
+    default:
+        break;
+    }
+
+    // ---- 数字键 1-9:选中当前页第 n 个候选 ----
+    if (vk >= '1' && vk <= '9')
+    {
+        if (apply && m_cands)
+        {
+            // 候选个数可在"JyutIME 设置"里改(1~9),按住设置为准
+            const size_t pageSize = (size_t)Settings::CandidatesPerPage();
+            size_t slot = (size_t)(vk - '1');              // 当前页里第几个
+            size_t idx  = (m_sel / pageSize) * pageSize + slot;
+            if (slot < pageSize && idx < m_cands->size())  // 必须落在当前页内
+            {
+                m_sel        = idx;
+                m_commitText = (*m_cands)[idx].word;
+                LearnChoice(m_commitText);   // 记忆:记住用户选了这个词
+                m_pendingOp  = FlushRequest::Op::Commit;
+            }
+            // 超出当前页范围:吞掉键,什么都不做
+        }
+        return true;
+    }
+
+    // ---- 其它键(功能键等):放行,输入状态保持不变 ----
+    return false;
+}
+
+/*==============================================================================
+ * DoLookup —— 查词典,更新候选
+ *============================================================================*/
+void CTextService::DoLookup()
+{
+    auto cands = std::make_shared<std::vector<DictEntry>>();
+    Dictionary::Instance().EnsureLoaded();      // 第一次会同步加载(通常已预热)
+    Dictionary::Instance().Lookup(m_input.c_str(), *cands, JYUTIME_MAX_CANDS);
+    m_cands = std::move(cands);
+    m_sel   = 0;
+}
+
+/*==============================================================================
+ * RequestFlush —— 把当前状态写进文档(通过编辑会话)
+ *
+ * TSF 规定:只有在"编辑会话"(拿到编辑锁)里才能改文档。
+ * 优先请求同步执行;程序正在模态/锁定时改排异步,稍后自动执行。
+ *============================================================================*/
+void CTextService::RequestFlush(ITfContext* pic)
+{
+    if (pic == nullptr || m_pendingOp == FlushRequest::Op::None)
+        return;
+
+    // 把这次要做的事做成"快照"放进编辑会话,
+    // 这样即使异步执行也不会丢失或错乱
+    CEditSession* es = new (std::nothrow) CEditSession(this);
+    if (es == nullptr)
+    {
+        m_pendingOp = FlushRequest::Op::None;
+        return;
+    }
+
+    es->req.op    = m_pendingOp;
+    es->req.text  = (m_pendingOp == FlushRequest::Op::Commit) ? m_commitText : m_input;
+    es->req.cands = m_cands;
+    es->req.sel   = m_sel;
+    es->req.pCtx  = pic;
+    pic->AddRef();
+    m_pendingOp = FlushRequest::Op::None;
+
+    HRESULT hrSession = S_OK;
+    HRESULT hr = pic->RequestEditSession(m_tid, es,
+                                         TF_ES_SYNC | TF_ES_READWRITE, &hrSession);
+    if (FAILED(hr) || FAILED(hrSession))
+    {
+        // 同步没拿到锁 -> 排队异步执行(TSF 稍后回调 DoEditSession)
+        pic->RequestEditSession(m_tid, es,
+                                TF_ES_ASYNC | TF_ES_READWRITE, &hrSession);
+    }
+
+    es->Release();       // TSF 若还在排队会自行 AddRef
+}
+
+/*==============================================================================
+ * CEditSession::DoEditSession —— TSF 拿到编辑锁后的回调
+ *============================================================================*/
+STDMETHODIMP CTextService::CEditSession::DoEditSession(TfEditCookie ec)
+{
+    return m_pSvc->FlushState(ec, req);
+}
+
+/*==============================================================================
+ * FlushState —— 真正修改文档内容(必须在编辑会话里调用)
+ *============================================================================*/
+HRESULT CTextService::FlushState(TfEditCookie ec, const FlushRequest& req)
+{
+    switch (req.op)
+    {
+    case FlushRequest::Op::Update:
+        // 更新组合串文本 + 光标跟到末尾 + 刷新候选窗
+        if (req.text.empty())
+            return S_OK;
+        if (FAILED(EnsureComposition(ec, req.pCtx)))
+            return E_FAIL;
+        SetCompositionText(ec, req.text);
+        MoveCaretToEnd(ec, req.pCtx);
+        ShowCandidateWindow(ec, req);
+        break;
+
+    case FlushRequest::Op::Commit:
+        // 组合串替换成选中的词,结束组合 -> 文字正式进入文档
+        if (m_pComposition != nullptr)
+        {
+            SetCompositionText(ec, req.text);
+            MoveCaretToEnd(ec, req.pCtx);          // 光标留在上屏文字后面
+            m_pComposition->EndComposition(ec);
+            ClearComposition();
+        }
+        ResetInputState();
+        m_wnd.Hide();
+        break;
+
+    case FlushRequest::Op::Cancel:
+        // 清空组合串并结束组合
+        if (m_pComposition != nullptr)
+        {
+            SetCompositionText(ec, L"");
+            m_pComposition->EndComposition(ec);
+            ClearComposition();
+        }
+        ResetInputState();
+        m_wnd.Hide();
+        break;
+
+    default:
+        break;
+    }
+    return S_OK;
+}
+
+/*==============================================================================
+ * EnsureComposition —— 必要时开始一个"组合串"
+ *
+ * 组合串(composition)就是文档里那段带下划线、还没定稿的文本。
+ *============================================================================*/
+HRESULT CTextService::EnsureComposition(TfEditCookie ec, ITfContext* pic)
+{
+    if (m_pComposition != nullptr)
+        return S_OK;                       // 已经有了
+    if (pic == nullptr)
+        return E_INVALIDARG;
+
+    // 在插入点处取一个空范围
+    ITfInsertAtSelection* pInsert = nullptr;
+    HRESULT hr = pic->QueryInterface(IID_ITfInsertAtSelection, (void**)&pInsert);
+    if (FAILED(hr))
+        return hr;
+
+    ITfRange* pRange = nullptr;
+    hr = pInsert->InsertTextAtSelection(ec, TF_IAS_QUERYONLY, nullptr, 0, &pRange);
+    pInsert->Release();
+    if (FAILED(hr) || pRange == nullptr)
+        return FAILED(hr) ? hr : E_FAIL;
+
+    // 用这个范围开始组合
+    ITfContextComposition* pCtxComp = nullptr;
+    hr = pic->QueryInterface(IID_ITfContextComposition, (void**)&pCtxComp);
+    if (SUCCEEDED(hr))
+    {
+        hr = pCtxComp->StartComposition(ec, pRange, this, &m_pComposition);
+        pCtxComp->Release();
+    }
+    pRange->Release();
+
+    if (SUCCEEDED(hr) && m_pComposition != nullptr)
+    {
+        m_pCompositionCtx = pic;
+        m_pCompositionCtx->AddRef();
+    }
+    return hr;
+}
+
+/*==============================================================================
+ * SetCompositionText —— 修改组合串内容
+ *============================================================================*/
+HRESULT CTextService::SetCompositionText(TfEditCookie ec, const std::wstring& text)
+{
+    if (m_pComposition == nullptr)
+        return S_FALSE;
+
+    ITfRange* pRange = nullptr;
+    HRESULT hr = m_pComposition->GetRange(&pRange);
+    if (FAILED(hr) || pRange == nullptr)
+        return FAILED(hr) ? hr : E_FAIL;
+
+    hr = pRange->SetText(ec, 0, text.c_str(), (LONG)text.size());
+    pRange->Release();
+    return hr;
+}
+
+/*==============================================================================
+ * MoveCaretToEnd —— 把光标(选区)移到组合串/文字的末尾
+ *
+ * 很重要的一小步:只改文本不移选区的话,不少程序(尤其浏览器内核的编辑框)
+ * 的光标会一直停在组合串开头,打出来的字全堆在光标右边、光标永远在最左边,
+ * 没法正常打字。把折叠的空选区挪到文本末尾,光标就跟在字后面了。
+ *============================================================================*/
+HRESULT CTextService::MoveCaretToEnd(TfEditCookie ec, ITfContext* pic)
+{
+    if (m_pComposition == nullptr || pic == nullptr)
+        return S_FALSE;
+
+    ITfRange* pRange = nullptr;
+    HRESULT hr = m_pComposition->GetRange(&pRange);
+    if (FAILED(hr) || pRange == nullptr)
+        return FAILED(hr) ? hr : E_FAIL;
+
+    // 克隆出末尾的空范围 = 光标该在的位置
+    ITfRange* pCaret = nullptr;
+    hr = pRange->Clone(&pCaret);
+    if (SUCCEEDED(hr) && pCaret != nullptr)
+    {
+        pCaret->Collapse(ec, TF_ANCHOR_END);
+        TF_SELECTION sel = {};
+        sel.range = pCaret;
+        sel.style.ase = TF_AE_NONE;
+        sel.style.fInterimChar = FALSE;
+        pic->SetSelection(ec, 1, &sel);
+        pCaret->Release();
+    }
+
+    pRange->Release();
+    return hr;
+}
+
+/*==============================================================================
+ * ClearComposition / ResetInputState —— 清理状态
+ *============================================================================*/
+void CTextService::ClearComposition()
+{
+    if (m_pComposition != nullptr)
+    {
+        m_pComposition->Release();
+        m_pComposition = nullptr;
+    }
+    if (m_pCompositionCtx != nullptr)
+    {
+        m_pCompositionCtx->Release();
+        m_pCompositionCtx = nullptr;
+    }
+}
+
+void CTextService::ResetInputState()
+{
+    m_input.clear();
+    m_commitText.clear();
+    m_cands.reset();
+    m_sel = 0;
+    m_pendingOp = FlushRequest::Op::None;
+}
+
+/*==============================================================================
+ * ShowCandidateWindow —— 显示/更新候选窗
+ *============================================================================*/
+void CTextService::ShowCandidateWindow(TfEditCookie ec, const FlushRequest& req)
+{
+    if (!req.cands || req.cands->empty())
+    {
+        m_wnd.Hide();
+        return;
+    }
+
+    // 把候选词条文本交给窗口
+    std::vector<std::wstring> texts;
+    texts.reserve(req.cands->size());
+    for (const DictEntry& e : *req.cands)
+        texts.push_back(e.word);
+
+    RECT anchor = GetAnchorRect(req.pCtx, ec);
+    m_wnd.Show(texts, req.sel, Settings::CandidatesPerPage(), anchor);
+}
+
+/*==============================================================================
+ * GetAnchorRect —— 求候选窗的锚点(屏幕坐标)
+ *
+ * 优先问应用程序"这段文字画在哪"(最准);
+ * 拿不到就用系统光标位置,再不行用鼠标位置。
+ *============================================================================*/
+RECT CTextService::GetAnchorRect(ITfContext* pic, TfEditCookie ec)
+{
+    RECT rc = { 0, 0, 0, 0 };
+
+    // 1) 应用程序给出的文字位置
+    if (pic != nullptr && ec != 0)
+    {
+        ITfContextView* pView = nullptr;
+        if (SUCCEEDED(pic->GetActiveView(&pView)) && pView != nullptr)
+        {
+            ITfRange* pRange = nullptr;
+            if (m_pComposition != nullptr &&
+                SUCCEEDED(m_pComposition->GetRange(&pRange)) && pRange != nullptr)
+            {
+                BOOL clipped = FALSE;
+                if (SUCCEEDED(pView->GetTextExt(ec, pRange, &rc, &clipped)) &&
+                    !IsRectEmpty(&rc))
+                {
+                    pRange->Release();
+                    pView->Release();
+                    return rc;
+                }
+                pRange->Release();
+            }
+            pView->Release();
+        }
+    }
+
+    // 2) 系统光标(插入点)位置
+    HWND hwndFg = GetForegroundWindow();
+    GUITHREADINFO gi = { sizeof(gi) };
+    DWORD tidFg = (hwndFg != nullptr) ? GetWindowThreadProcessId(hwndFg, nullptr) : 0;
+    if (tidFg != 0 && GetGUIThreadInfo(tidFg, &gi))
+    {
+        if (gi.hwndCaret != nullptr)
+        {
+            RECT r = gi.rcCaret;
+            MapWindowPoints(gi.hwndCaret, nullptr, (POINT*)&r, 2);
+            if (!IsRectEmpty(&r))
+                return r;
+            POINT pt = { 0, 0 };
+            ClientToScreen(gi.hwndCaret, &pt);
+            rc = { pt.x, pt.y, pt.x, pt.y };
+            return rc;
+        }
+        if (gi.hwndFocus != nullptr)
+        {
+            POINT pt = { 0, 0 };
+            ClientToScreen(gi.hwndFocus, &pt);
+            rc = { pt.x, pt.y, pt.x, pt.y };
+            return rc;
+        }
+    }
+
+    // 3) 鼠标位置兜底
+    POINT pt = { 0, 0 };
+    GetCursorPos(&pt);
+    rc = { pt.x, pt.y, pt.x, pt.y };
+    return rc;
+}
+
+/*==============================================================================
+ * LearnChoice —— 记忆:用户用"当前输入的拼音"上屏了这个词
+ *
+ * 做两件事(数据存在 HKCU,实现见 Memory.h):
+ *   1) 自动调频:记一次次数;下次打同样的拼音,这个词排到候选最前;
+ *   2) 用户造词:3 秒内连续上屏的词连起来当新词学下来
+ *      (如逐字上屏"范""小""勤"后,以后打整句拼音就能出"范小勤")。
+ *============================================================================*/
+void CTextService::LearnChoice(const std::wstring& word)
+{
+    // 输入键归一:只留小写字母(和词典的匹配键一致)
+    std::string key;
+    key.reserve(m_input.size());
+    for (wchar_t c : m_input)
+    {
+        if (c >= L'A' && c <= L'Z')
+            c = c - L'A' + L'a';
+        if (c >= L'a' && c <= L'z')
+            key.push_back((char)c);
+    }
+    if (key.empty() || word.empty())
+        return;
+
+    Memory::Add(key, word);                  // 1) 单词调频
+
+    // 2) 连续上屏的词连成"用户造词"(3 秒内;拼音连起来不超过 24 字母)
+    DWORD now = GetTickCount();
+    if (!m_chainKey.empty() && (now - m_chainTick) < 3000 &&
+        m_chainKey.size() + key.size() <= 24)
+    {
+        m_chainKey  += key;
+        m_chainWord += word;
+        Memory::Add(m_chainKey, m_chainWord);
+    }
+    else
+    {
+        m_chainKey  = key;                   // 链断了:从这个词重新开始
+        m_chainWord = word;
+    }
+    m_chainTick = now;
+}
+
+/*==============================================================================
+ * 候选窗鼠标点击 -> 上屏
+ *============================================================================*/
+void CTextService::OnCandidateClicked(size_t index)
+{
+    if (!m_cands || index >= m_cands->size())
+        return;
+
+    m_sel        = index;
+    m_commitText = (*m_cands)[index].word;
+    LearnChoice(m_commitText);               // 记忆:记住用户选了这个词
+    m_pendingOp  = FlushRequest::Op::Commit;
+    RequestFlush(m_pCompositionCtx);
+}
+
+/*==============================================================================
+ * ITfThreadMgrEventSink —— 焦点切换等
+ *============================================================================*/
+STDMETHODIMP CTextService::OnInitDocumentMgr(ITfDocumentMgr*)
+{
+    return S_OK;
+}
+
+STDMETHODIMP CTextService::OnUninitDocumentMgr(ITfDocumentMgr*)
+{
+    return S_OK;
+}
+
+STDMETHODIMP CTextService::OnSetFocus(ITfDocumentMgr* pdimFocus,
+                                      ITfDocumentMgr* pdimPrevFocus)
+{
+    // 换了文档就先把候选窗收起来(组合串由 OnCompositionTerminated 清理)
+    if (pdimFocus != pdimPrevFocus)
+        m_wnd.Hide();
+    return S_OK;
+}
+
+STDMETHODIMP CTextService::OnPushContext(ITfContext*)
+{
+    return S_OK;
+}
+
+STDMETHODIMP CTextService::OnPopContext(ITfContext*)
+{
+    return S_OK;
+}
+
+/*==============================================================================
+ * ITfCompositionSink —— 组合串被程序强行终止(如用户点了别处)
+ *============================================================================*/
+STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie /*ecWrite*/,
+                                                   ITfComposition* pComposition)
+{
+    if (pComposition == m_pComposition)
+    {
+        ClearComposition();
+        ResetInputState();
+        m_wnd.Hide();
+    }
+    return S_OK;
+}
+
+/*==============================================================================
+ * ITfDisplayAttributeProvider —— 提供组合串的显示属性
+ *============================================================================*/
+STDMETHODIMP CTextService::EnumDisplayAttributeInfo(IEnumTfDisplayAttributeInfo** ppEnum)
+{
+    if (ppEnum == nullptr)
+        return E_POINTER;
+    *ppEnum = new (std::nothrow) CEnumDisplayAttributeInfo();
+    return (*ppEnum != nullptr) ? S_OK : E_OUTOFMEMORY;
+}
+
+STDMETHODIMP CTextService::GetDisplayAttributeInfo(REFGUID rguid,
+                                                   ITfDisplayAttributeInfo** ppInfo)
+{
+    if (ppInfo == nullptr)
+        return E_POINTER;
+    if (rguid != GUID_DISPLAY_ATTRIBUTE_INPUT)
+    {
+        *ppInfo = nullptr;
+        return E_INVALIDARG;
+    }
+    *ppInfo = new (std::nothrow) CDisplayAttributeInfo();
+    return (*ppInfo != nullptr) ? S_OK : E_OUTOFMEMORY;
+}
