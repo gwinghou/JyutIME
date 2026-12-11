@@ -237,7 +237,15 @@ int wmain(int argc, wchar_t** argv)
     SetConsoleOutputCP(65001);
     _setmode(_fileno(stdout), _O_U8TEXT);
     Memory::Clear();          // 记忆会改变候选排序,先清空保证测试确定性
-    // 模糊/简繁存注册表、随时可改,测试要确定结果,全部钉死
+    // 模糊/简繁存在注册表里(输入法每次按键现读):测试要确定结果先全部关掉,
+    // 同时记下用户原来的值,测试结束再恢复,避免跑一次测试就改掉用户的设置
+    const bool saveTrad = Settings::OutputTraditional();
+    const bool saveKW   = Settings::FuzzyKW();
+    const bool saveGW   = Settings::FuzzyGW();
+    const bool saveAA   = Settings::FuzzyFinals();
+    const bool saveNL   = Settings::FuzzyNL();
+    const bool saveOE   = Settings::FuzzyOE();
+    const bool saveNAS  = Settings::FuzzyNasal();
     Settings::SetOutputTraditional(false);
     Settings::SetFuzzyKW(false);
     Settings::SetFuzzyGW(false);
@@ -508,6 +516,21 @@ int wmain(int argc, wchar_t** argv)
                       L"记忆:nei 选过'呢'后,'呢'排第一");
         }
 
+        // ---- 测试 15:词语输入时的单字候选(选单字后剩下的字母继续打) ----
+        {
+            std::wstring beforePart = ReadText(pCtx, tid);
+            MoveCaret(pCtx, tid, true);
+            // neihou 的候选:你好/您好/你好嘢/你好似/你好吗/你好有心/你(第7)/呢……
+            // 选第 7 个"你"(单字,键只有 nei),剩下的 "hou" 应该留在组合串里
+            SendText(pSink, pCtx, "neihou");
+            SendKey(pSink, pCtx, '7');
+            CheckText(pCtx, tid, (beforePart + L"\x4F60hou").c_str(),
+                      L"单字候选:neihou 选第7个'你' => 上屏你,剩下 hou 继续组合");
+            SendKey(pSink, pCtx, VK_ESCAPE);  // 取消剩下的字母
+            CheckText(pCtx, tid, (beforePart + L"\x4F60").c_str(),
+                      L"单字候选:取消剩余字母后只剩你");
+        }
+
         pTip->Deactivate();
         pSink->Release();
     }
@@ -593,6 +616,15 @@ int wmain(int argc, wchar_t** argv)
 
     FreeLibrary(hDll);
     CoUninitialize();
+
+    // 恢复用户原来的设置(测试开始时关掉的模糊/简繁)
+    Settings::SetOutputTraditional(saveTrad);
+    Settings::SetFuzzyKW(saveKW);
+    Settings::SetFuzzyGW(saveGW);
+    Settings::SetFuzzyFinals(saveAA);
+    Settings::SetFuzzyNL(saveNL);
+    Settings::SetFuzzyOE(saveOE);
+    Settings::SetFuzzyNasal(saveNAS);
 
     wprintf(L"\n%s (失败 %d 项)\n", g_fail == 0 ? L"全部通过" : L"存在失败", g_fail);
     return g_fail == 0 ? 0 : 1;

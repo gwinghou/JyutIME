@@ -95,6 +95,7 @@ private:
 
         Op   op   = Op::None;
         std::wstring text;                 // Update:组合文本;Commit:上屏文本
+        std::wstring rest;                 // Commit:选了单字候选时,剩下要继续打的字母
         std::shared_ptr<const std::vector<DictEntry>> cands; // 当时候选快照
         size_t sel = 0;                    // 当时高亮下标
         ITfContext* pCtx = nullptr;        // 目标文档(AddRef)
@@ -145,7 +146,8 @@ private:
     bool ProcessKey(WPARAM vk, bool apply);   // 按键处理;apply=false 仅询问不改变状态
     void ToggleEnglishMode(ITfContext* pic);  // 切换中/英(Shift 单击/语言栏按钮共用)
     void DoLookup();                          // 根据 m_input 查词典
-    void LearnChoice(const std::wstring& word); // 记忆:记住用户选了这个词
+    void LearnChoice(const std::wstring& word,
+                     const std::string& key = std::string()); // 记忆:记住用户选了这个词
     void RequestFlush(ITfContext* pic);       // 请求一次编辑会话
     HRESULT FlushState(TfEditCookie ec, const FlushRequest& req); // 真正写文档
     HRESULT EnsureComposition(TfEditCookie ec, ITfContext* pic); // 开始组合
@@ -172,6 +174,7 @@ private:
     std::shared_ptr<const std::vector<DictEntry>> m_cands; // 当前候选
     size_t        m_sel = 0;                  // 高亮候选下标
     std::wstring  m_commitText;               // 待上屏文本
+    std::wstring  m_restInput;                // 单字候选上屏后,剩下要继续打的字母
 
     // 记忆:最近连续上屏的拼音和词(3 秒内连成"用户造词",见 LearnChoice)
     std::string   m_chainKey;

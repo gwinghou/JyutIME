@@ -83,10 +83,13 @@ public:
     //   out         —— 返回候选;先"完全匹配"的词条,后"前缀匹配"的词条
     //   maxOut      —— 最多返回多少个候选
     //   withMemory  —— 是否应用"记忆"提权(测试可关掉,避免受实时学习干扰)
+    //   rules       —— 模糊拼音规则;传 nullptr 则按当前设置现读(产品默认),
+    //                  测试可显式传一套,既不读注册表也不改用户设置
     void Lookup(const wchar_t* input,
                 std::vector<DictEntry>& out,
                 size_t maxOut = 200,
-                bool withMemory = true) const;
+                bool withMemory = true,
+                const FuzzyRules* rules = nullptr) const;
 
     // 已加载的词条数
     size_t size() const { return entries_.size(); }

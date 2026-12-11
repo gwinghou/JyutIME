@@ -48,14 +48,21 @@ static int g_fail = 0;
  * 打印某个输入的候选列表(含常用度得分)
  *-------------------------------------------------------------------------*/
 /*---------------------------------------------------------------------------
+ * 测试默认规则:模糊拼音全部关闭。
+ * 模糊规则直接作为参数传给 Lookup(不读注册表),所以测试结果不受用户
+ * 实时修改设置的影响,也不会把用户勾好的模糊选项改掉。
+ *-------------------------------------------------------------------------*/
+static const FuzzyRules kNoFuzzy;
+
+/*---------------------------------------------------------------------------
  * 演示:打出前 n 个候选(withMemory=false 忽略记忆,
  * 避免真人边打字边跑测试时,实时学习数据干扰结果)
  *-------------------------------------------------------------------------*/
 static void Show(const wchar_t* label, const wchar_t* input, size_t n = 8,
-                 bool withMemory = false)
+                 bool withMemory = false, const FuzzyRules* rules = &kNoFuzzy)
 {
     std::vector<DictEntry> cands;
-    Dictionary::Instance().Lookup(input, cands, 200, withMemory);
+    Dictionary::Instance().Lookup(input, cands, 200, withMemory, rules);
     wprintf(L"  %-8ls %-10ls ->", label, input);
     for (size_t i = 0; i < cands.size() && i < n; ++i)
         wprintf(L" %ls(%d)", cands[i].word.c_str(), cands[i].score);
@@ -66,10 +73,10 @@ static void Show(const wchar_t* label, const wchar_t* input, size_t n = 8,
  * 断言:候选列表第 index 名(0 起)应为某词
  *-------------------------------------------------------------------------*/
 static void ExpectAt(const wchar_t* input, size_t index, const wchar_t* expect,
-                     bool withMemory = false)
+                     bool withMemory = false, const FuzzyRules* rules = &kNoFuzzy)
 {
     std::vector<DictEntry> cands;
-    Dictionary::Instance().Lookup(input, cands, 200, withMemory);
+    Dictionary::Instance().Lookup(input, cands, 200, withMemory, rules);
     bool ok = index < cands.size() && cands[index].word == expect;
     wprintf(L"  [%ls] 第 %u 名应为 %-6ls : %-6ls  %ls\n",
             input, (unsigned)(index + 1), expect,
@@ -82,10 +89,10 @@ static void ExpectAt(const wchar_t* input, size_t index, const wchar_t* expect,
  * 断言:候选列表前 topN 名内应包含某词
  *-------------------------------------------------------------------------*/
 static void ExpectIn(const wchar_t* input, const wchar_t* expect, size_t topN,
-                     bool withMemory = false)
+                     bool withMemory = false, const FuzzyRules* rules = &kNoFuzzy)
 {
     std::vector<DictEntry> cands;
-    Dictionary::Instance().Lookup(input, cands, 200, withMemory);
+    Dictionary::Instance().Lookup(input, cands, 200, withMemory, rules);
     size_t pos = (size_t)-1;
     for (size_t i = 0; i < cands.size(); ++i)
         if (cands[i].word == expect) { pos = i; break; }
@@ -103,10 +110,10 @@ static void ExpectIn(const wchar_t* input, const wchar_t* expect, size_t topN,
  * 断言:候选列表前 topN 名内"不应"包含某词
  *-------------------------------------------------------------------------*/
 static void ExpectNotIn(const wchar_t* input, const wchar_t* expect, size_t topN,
-                        bool withMemory = false)
+                        bool withMemory = false, const FuzzyRules* rules = &kNoFuzzy)
 {
     std::vector<DictEntry> cands;
-    Dictionary::Instance().Lookup(input, cands, 200, withMemory);
+    Dictionary::Instance().Lookup(input, cands, 200, withMemory, rules);
     size_t pos = (size_t)-1;
     for (size_t i = 0; i < cands.size(); ++i)
         if (cands[i].word == expect) { pos = i; break; }
@@ -160,13 +167,7 @@ int wmain(int argc, wchar_t** argv)
     Memory::Clear();          // 记忆会改变候选排序,先清空保证测试确定性
     // 模糊拼音/简繁都存注册表(设置程序随时可改、立即生效),
     // 测试要确定的结果,这里全部钉死
-    Settings::SetOutputTraditional(false);
-    Settings::SetFuzzyKW(false);
-    Settings::SetFuzzyGW(false);
-    Settings::SetFuzzyFinals(false);
-    Settings::SetFuzzyNL(false);
-    Settings::SetFuzzyOE(false);
-    Settings::SetFuzzyNasal(false);
+    Settings::SetOutputTraditional(false);   // 上屏字体仍按设置(简/繁)测,先固定简体
     wprintf(L"\n[候选排序]\n");
     Show(L"单音节", L"nei");
     Show(L"单音节", L"hou");
@@ -184,6 +185,8 @@ int wmain(int argc, wchar_t** argv)
     wprintf(L"\n[排序断言]\n");
     ExpectAt(L"neihou", 0, L"你好");
     ExpectAt(L"nei'hou", 0, L"你好");
+    ExpectIn(L"neihou", L"你", 200);      // 词语后面也列单字(你 = nei)
+    ExpectIn(L"neihou", L"泥", 200);      // 泥 = nei
     ExpectIn(L"nei", L"你", 5);
     ExpectIn(L"hou", L"好", 5);
     ExpectIn(L"ngo", L"我", 3);
@@ -218,61 +221,54 @@ int wmain(int argc, wchar_t** argv)
     Settings::SetOutputTraditional(false); // 恢复默认简体
     ExpectIn(L"mgoi", L"唔该", 3);        // 恢复后又是简体
 
-    // ---- 5) 模糊拼音(设置里可开关) ----
+    // ---- 5) 模糊拼音(每个开关独立;规则直接作为参数传给 Lookup) ----
+    // 注意:不写注册表,所以测试不会改掉用户勾好的模糊选项,
+    // 结果也不会被用户实时修改的设置干扰(规则只来自这里的变量)
     wprintf(L"\n[模糊拼音]\n");
-    Settings::SetFuzzyKW(false);
-    Settings::SetFuzzyGW(false);
-    Settings::SetFuzzyFinals(false);
-    Settings::SetFuzzyNasal(false);
+    FuzzyRules fzKW;   fzKW.kw  = true;   // 只开 k/kw
+    FuzzyRules fzGW;   fzGW.gw  = true;   // 只开 g/gw
+    FuzzyRules fzAA;   fzAA.aa  = true;   // 只开 a/aa 韵腹系列
+    FuzzyRules fzNL;   fzNL.nl  = true;   // 只开 n/l 声母
+    FuzzyRules fzOE;   fzOE.oe  = true;   // 只开 oe/eo 韵腹系列
+    FuzzyRules fzNAS;  fzNAS.nas = true;  // 只开鼻音单独韵母 m/ng
+
     ExpectNotIn(L"gong", L"广", 200);     // 不模糊:gong 出不了"廣(gwong)"
     ExpectNotIn(L"kan",  L"群", 200);     // 不模糊:kan  出不了"群(kwan)"
     ExpectNotIn(L"dan",  L"单", 200);     // 不模糊:dan  出不了"單(daan)"
     ExpectNotIn(L"bak",  L"白", 200);     // 不模糊:bak  出不了"白(baak)"
 
-    Settings::SetFuzzyKW(true);           // 模糊声母 k/kw(独立开关)
-    ExpectIn(L"kan",  L"群", 20);         // kan  出"群(kwan)"
-    ExpectIn(L"kwan", L"勤", 20);         // 反向:kwan 出"勤(kan)"
-    ExpectNotIn(L"gong", L"广", 200);     // g/gw 没开:廣(gwong)照样出不了
-    Settings::SetFuzzyKW(false);
-    ExpectNotIn(L"kan", L"群", 200);      // 关掉就恢复精确
+    ExpectIn(L"kan",  L"群", 20, false, &fzKW);      // kan  出"群(kwan)"
+    ExpectIn(L"kwan", L"勤", 20, false, &fzKW);      // 反向:kwan 出"勤(kan)"
+    ExpectNotIn(L"gong", L"广", 200, false, &fzKW);  // g/gw 没开:廣(gwong)照样出不了
+    ExpectNotIn(L"kan", L"群", 200);                 // 不传规则:恢复精确
 
-    Settings::SetFuzzyGW(true);           // 模糊声母 g/gw(独立开关)
-    ExpectIn(L"gong",  L"广", 20);        // gong  出"廣(gwong)"
-    ExpectIn(L"gwong", L"讲", 20);        // 反向:gwong 出"講(gong)"
-    ExpectNotIn(L"kan", L"群", 200);      // k/kw 没开:群(kwan)照样出不了
-    Settings::SetFuzzyGW(false);
-    ExpectNotIn(L"gong", L"广", 200);     // 关掉就恢复精确
+    ExpectIn(L"gong",  L"广", 20, false, &fzGW);     // gong  出"廣(gwong)"
+    ExpectIn(L"gwong", L"讲", 20, false, &fzGW);     // 反向:gwong 出"講(gong)"
+    ExpectNotIn(L"kan", L"群", 200, false, &fzGW);   // k/kw 没开:群(kwan)照样出不了
+    ExpectNotIn(L"gong", L"广", 200);
 
-    Settings::SetFuzzyFinals(true);       // 模糊韵腹 a/aa 系列
-    ExpectIn(L"dan", L"单", 20);          // dan  出"單(daan)"
-    ExpectIn(L"dai", L"大", 20);          // dai  出"大(daai)"
-    ExpectIn(L"bak", L"白", 20);          // bak  出"白(baak)"(ak/aak)
-    Settings::SetFuzzyFinals(false);
-    ExpectNotIn(L"dan", L"单", 200);      // 关掉就恢复精确
+    ExpectIn(L"dan", L"单", 20, false, &fzAA);       // dan  出"單(daan)"
+    ExpectIn(L"dai", L"大", 20, false, &fzAA);       // dai  出"大(daai)"
+    ExpectIn(L"bak", L"白", 20, false, &fzAA);       // bak  出"白(baak)"(ak/aak)
+    ExpectNotIn(L"dan", L"单", 200);                 // 不传规则:恢复精确
 
-    Settings::SetFuzzyNL(true);           // 模糊声母 n/l
-    ExpectIn(L"lei", L"你", 20);          // lei  出"你(nei)"
-    ExpectIn(L"nei", L"李", 20);          // 反向:nei 出"李(lei)"
-    ExpectIn(L"lou", L"脑", 20);          // lou  出"腦(nou)"
-    Settings::SetFuzzyNL(false);
-    ExpectNotIn(L"lei", L"你", 200);      // 关掉就恢复精确
+    ExpectIn(L"lei", L"你", 20, false, &fzNL);       // lei  出"你(nei)"
+    ExpectIn(L"nei", L"李", 20, false, &fzNL);       // 反向:nei 出"李(lei)"
+    ExpectIn(L"lou", L"脑", 20, false, &fzNL);       // lou  出"腦(nou)"
+    ExpectNotIn(L"lei", L"你", 200);
 
-    Settings::SetFuzzyOE(true);           // 模糊韵腹 oe/eo 系列(6 种组合全覆盖)
-    ExpectIn(L"heo", L"靴", 20);          // eo   出"靴(hoe)"
-    ExpectIn(L"loei", L"雷", 20);         // oei  出"雷(leoi)"
-    ExpectIn(L"zoen", L"津", 20);         // oen  出"津(zeon)"
-    ExpectIn(L"loet", L"律", 20);         // oet  出"律(leot)"
-    ExpectIn(L"heong", L"香", 20);        // eong 出"香(hoeng)"
-    ExpectIn(L"jeok", L"约", 20);         // eok  出"約(joek)"
-    Settings::SetFuzzyOE(false);
-    ExpectNotIn(L"heo", L"靴", 200);      // 关掉就恢复精确
+    ExpectIn(L"heo",   L"靴", 20, false, &fzOE);     // eo   出"靴(hoe)"
+    ExpectIn(L"loei",  L"雷", 20, false, &fzOE);     // oei  出"雷(leoi)"
+    ExpectIn(L"zoen",  L"津", 20, false, &fzOE);     // oen  出"津(zeon)"
+    ExpectIn(L"loet",  L"律", 20, false, &fzOE);     // oet  出"律(leot)"
+    ExpectIn(L"heong", L"香", 20, false, &fzOE);     // eong 出"香(hoeng)"
+    ExpectIn(L"jeok",  L"约", 20, false, &fzOE);     // eok  出"約(joek)"
+    ExpectNotIn(L"heo", L"靴", 200);
 
-    Settings::SetFuzzyNasal(true);        // 模糊鼻音单独韵母 m/ng
-    ExpectIn(L"ng", L"唔", 20);           // ng    出"唔(m)"
-    ExpectIn(L"m",  L"五", 20);           // 反向:m 出"五(ng)"(全靠本规则)
-    ExpectIn(L"nggoi", L"唔该", 20);       // 词里同样:nggoi 出"唔該(mgoi)"
-    ExpectIn(L"ngo", L"我", 5);           // 我(ngo)是声母 ng,不受影响
-    Settings::SetFuzzyNasal(false);
+    ExpectIn(L"ng",    L"唔", 20, false, &fzNAS);    // ng    出"唔(m)"
+    ExpectIn(L"m",     L"五", 20, false, &fzNAS);    // 反向:m 出"五(ng)"(全靠本规则)
+    ExpectIn(L"nggoi", L"唔该", 20, false, &fzNAS);  // 词里同样:nggoi 出"唔該(mgoi)"
+    ExpectIn(L"ngo",   L"我", 5,  false, &fzNAS);    // 我(ngo)是声母 ng,不受影响
     // 关掉就恢复精确。注意:不能反向断言"ng 不出唔"——词典里"唔"本身
     // 就有 m/ng 两行异读,"唔"读 ng 是词典事实,与本开关无关
     ExpectNotIn(L"m", L"五", 200);        // m 出不了"五(五只有 ng 音)"

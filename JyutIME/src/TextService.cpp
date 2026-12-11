@@ -342,6 +342,36 @@ STDMETHODIMP CTextService::OnPreservedKey(ITfContext*, REFGUID, BOOL* pfEaten)
 }
 
 /*==============================================================================
+ * PartialRest —— 判断是不是"单字候选",是的话算出剩下要继续打的字母
+ *
+ * 查词时会把"输入开头几个音节"的单字也列进候选(见 Dictionary::Lookup),
+ * 例如输入 neihou 时的 你(nei)/呢(nei)/泥(nei)。
+ * 选这种候选只上屏那一个字,后面的字母(hou)要留在组合串里继续打。
+ * 返回的是归一化小写字母(如 L"hou");不是单字候选就返回空,按整词上屏。
+ *============================================================================*/
+static std::wstring PartialRest(const std::wstring& input, const DictEntry& e)
+{
+    if (e.key.empty() || e.key.size() >= input.size())
+        return std::wstring();                 // 不是"开头一小段",正常整词上屏
+
+    // 输入归一成小写字母后和候选的拼音键比较
+    std::string norm;
+    norm.reserve(input.size());
+    for (wchar_t c : input)
+    {
+        if (c >= L'A' && c <= L'Z')
+            c = c - L'A' + L'a';
+        if (c >= L'a' && c <= L'z')
+            norm.push_back((char)c);
+    }
+    if (norm.compare(0, e.key.size(), e.key) != 0)
+        return std::wstring();                 // 键不是输入的开头(如模糊音错位):整词上屏
+
+    std::string rest = norm.substr(e.key.size());
+    return std::wstring(rest.begin(), rest.end());
+}
+
+/*==============================================================================
  * ProcessKey —— 具体按键逻辑
  *
  * 参数 apply=false 只回答"要不要吃这个键";apply=true 才真正修改状态。
@@ -401,11 +431,16 @@ bool CTextService::ProcessKey(WPARAM vk, bool apply)
         {
             if (vk == VK_SPACE && m_cands && !m_cands->empty())
             {
-                m_commitText = (*m_cands)[m_sel].word;
-                LearnChoice(m_commitText);   // 记忆:记住用户选了这个词
+                const DictEntry& chosen = (*m_cands)[m_sel];
+                m_commitText = chosen.word;
+                m_restInput  = PartialRest(m_input, chosen);  // 单字候选:剩下字母继续打
+                LearnChoice(m_commitText, chosen.key);        // 记忆:记住用户选了这个词
             }
             else
+            {
                 m_commitText = m_input;      // 原样上屏字母,不记忆
+                m_restInput.clear();
+            }
             m_pendingOp = FlushRequest::Op::Commit;
         }
         return true;
@@ -482,9 +517,11 @@ bool CTextService::ProcessKey(WPARAM vk, bool apply)
             size_t idx  = (m_sel / pageSize) * pageSize + slot;
             if (slot < pageSize && idx < m_cands->size())  // 必须落在当前页内
             {
+                const DictEntry& chosen = (*m_cands)[idx];
                 m_sel        = idx;
-                m_commitText = (*m_cands)[idx].word;
-                LearnChoice(m_commitText);   // 记忆:记住用户选了这个词
+                m_commitText = chosen.word;
+                m_restInput  = PartialRest(m_input, chosen);  // 单字候选:剩下字母继续打
+                LearnChoice(m_commitText, chosen.key);        // 记忆:记住用户选了这个词
                 m_pendingOp  = FlushRequest::Op::Commit;
             }
             // 超出当前页范围:吞掉键,什么都不做
@@ -530,6 +567,7 @@ void CTextService::RequestFlush(ITfContext* pic)
 
     es->req.op    = m_pendingOp;
     es->req.text  = (m_pendingOp == FlushRequest::Op::Commit) ? m_commitText : m_input;
+    es->req.rest  = m_restInput;
     es->req.cands = m_cands;
     es->req.sel   = m_sel;
     es->req.pCtx  = pic;
@@ -586,6 +624,27 @@ HRESULT CTextService::FlushState(TfEditCookie ec, const FlushRequest& req)
         }
         ResetInputState();
         m_wnd.Hide();
+
+        // 选的是"单字候选"(只对应输入开头一两个音节):把剩下的字母接着打。
+        // 例:打 neihou 选"你" -> 上屏"你",组合串里剩下 "hou",可以继续选"好"。
+        if (!req.rest.empty())
+        {
+            m_input = req.rest;
+            DoLookup();                            // 用剩下的字母重新查词
+            if (SUCCEEDED(EnsureComposition(ec, req.pCtx)))
+            {
+                SetCompositionText(ec, m_input);
+                MoveCaretToEnd(ec, req.pCtx);
+
+                FlushRequest upd;                  // 按"更新"刷新候选窗
+                upd.op    = FlushRequest::Op::Update;
+                upd.text  = m_input;
+                upd.cands = m_cands;
+                upd.sel   = m_sel;
+                upd.pCtx  = req.pCtx;
+                ShowCandidateWindow(ec, upd);
+            }
+        }
         break;
 
     case FlushRequest::Op::Cancel:
@@ -722,6 +781,7 @@ void CTextService::ResetInputState()
 {
     m_input.clear();
     m_commitText.clear();
+    m_restInput.clear();
     m_cands.reset();
     m_sel = 0;
     m_pendingOp = FlushRequest::Op::None;
@@ -823,17 +883,21 @@ RECT CTextService::GetAnchorRect(ITfContext* pic, TfEditCookie ec)
  *   2) 用户造词:3 秒内连续上屏的词连起来当新词学下来
  *      (如逐字上屏"范""小""勤"后,以后打整句拼音就能出"范小勤")。
  *============================================================================*/
-void CTextService::LearnChoice(const std::wstring& word)
+void CTextService::LearnChoice(const std::wstring& word, const std::string& givenKey)
 {
-    // 输入键归一:只留小写字母(和词典的匹配键一致)
-    std::string key;
-    key.reserve(m_input.size());
-    for (wchar_t c : m_input)
+    // 输入键:优先用候选自带的拼音键(单字候选的键只有开头一两个音节,
+    // 学下来应该是"nei -> 你"而不是"neihou -> 你");没有就按当前输入归一化
+    std::string key = givenKey;
+    if (key.empty())
     {
-        if (c >= L'A' && c <= L'Z')
-            c = c - L'A' + L'a';
-        if (c >= L'a' && c <= L'z')
-            key.push_back((char)c);
+        key.reserve(m_input.size());
+        for (wchar_t c : m_input)
+        {
+            if (c >= L'A' && c <= L'Z')
+                c = c - L'A' + L'a';
+            if (c >= L'a' && c <= L'z')
+                key.push_back((char)c);
+        }
     }
     if (key.empty() || word.empty())
         return;
@@ -865,9 +929,11 @@ void CTextService::OnCandidateClicked(size_t index)
     if (!m_cands || index >= m_cands->size())
         return;
 
+    const DictEntry& chosen = (*m_cands)[index];
     m_sel        = index;
-    m_commitText = (*m_cands)[index].word;
-    LearnChoice(m_commitText);               // 记忆:记住用户选了这个词
+    m_commitText = chosen.word;
+    m_restInput  = PartialRest(m_input, chosen);  // 单字候选:剩下字母继续打
+    LearnChoice(m_commitText, chosen.key);        // 记忆:记住用户选了这个词
     m_pendingOp  = FlushRequest::Op::Commit;
     RequestFlush(m_pCompositionCtx);
 }

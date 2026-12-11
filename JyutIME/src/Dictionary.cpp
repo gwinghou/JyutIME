@@ -578,7 +578,8 @@ bool Dictionary::BuildSentence(const std::string& norm, const FuzzyRules& f,
 void Dictionary::Lookup(const wchar_t* input,
                         std::vector<DictEntry>& out,
                         size_t maxOut,
-                        bool withMemory) const
+                        bool withMemory,
+                        const FuzzyRules* rules) const
 {
     out.clear();
     if (input == nullptr || entries_.empty())
@@ -603,14 +604,20 @@ void Dictionary::Lookup(const wchar_t* input,
     if (norm.empty())
         return;
 
-    // ---- 2) 模糊拼音归一(开关全部现读设置) ----
+    // ---- 2) 模糊拼音归一 ----
+    // 规则来源:调用方显式传了就照用(测试用);否则按当前设置现读注册表(产品默认)
     FuzzyRules fz;
-    fz.kw  = Settings::FuzzyKW();
-    fz.gw  = Settings::FuzzyGW();
-    fz.aa  = Settings::FuzzyFinals();
-    fz.nl  = Settings::FuzzyNL();
-    fz.oe  = Settings::FuzzyOE();
-    fz.nas = Settings::FuzzyNasal();
+    if (rules != nullptr)
+        fz = *rules;
+    else
+    {
+        fz.kw  = Settings::FuzzyKW();
+        fz.gw  = Settings::FuzzyGW();
+        fz.aa  = Settings::FuzzyFinals();
+        fz.nl  = Settings::FuzzyNL();
+        fz.oe  = Settings::FuzzyOE();
+        fz.nas = Settings::FuzzyNasal();
+    }
     const bool fuzzy = fz.any();
 
     const std::string poolKey = Canon(norm, FuzzyRules::AllOn());  // 全规则:圈范围用
@@ -663,6 +670,51 @@ void Dictionary::Lookup(const wchar_t* input,
         if (out.size() >= maxOut)
             break;
         out.push_back(*h.e);
+    }
+
+    // ---- 4b) 单字候选:输入开头几个音节的单字也列进来 ----
+    // 例:打 neihou(你好)时,候选后面补上 你/呢/尼/泥(nei 的单字),
+    //     想拆成单字打时不用退格重打;选单字时只上屏这个字,
+    //     剩下的字母留在组合串里继续打(见 TextService 的 PartialRest)。
+    if (out.size() < maxOut)
+    {
+        std::vector<const DictEntry*> singles;
+        const size_t kLeadCap = 6;             // 开头最多按 6 个字母算(约 1~2 个音节)
+        const size_t maxLead = norm.size() < kLeadCap ? norm.size() : kLeadCap;
+
+        for (size_t len = 1; len <= maxLead; ++len)
+        {
+            const std::string head     = norm.substr(0, len);
+            const std::string headPool = Canon(head, FuzzyRules::AllOn());
+            const std::string headWant = fuzzy ? Canon(head, fz) : head;
+
+            auto lo = std::lower_bound(byCanon_.begin(), byCanon_.end(), headPool,
+                [](const DictEntry* e, const std::string& k) { return e->ckey < k; });
+            for (auto it = lo; it != byCanon_.end(); ++it)
+            {
+                const DictEntry* e = *it;
+                if (e->ckey != headPool)
+                    break;                     // 归一键相等的区间结束
+
+                const std::string tmp = fuzzy ? Canon(e->key, fz) : std::string();
+                const std::string& act = fuzzy ? tmp : e->key;
+                if (act != headWant)
+                    continue;
+                if (e->word.size() != 1)       // 只要单字
+                    continue;
+                singles.push_back(e);
+            }
+        }
+
+        // 常用的排前面
+        std::stable_sort(singles.begin(), singles.end(),
+            [](const DictEntry* a, const DictEntry* b) { return a->score > b->score; });
+        for (const DictEntry* e : singles)
+        {
+            if (out.size() >= maxOut)
+                break;
+            out.push_back(*e);
+        }
     }
 
     // ---- 5) 长句候选:整句切成词典里的词,各段取最佳候选拼成一句话 ----
