@@ -1,0 +1,4 @@
+JyutIME uninstall  2026/12/09 ßLÈı 20:40:13.93
+  64-bit unregistered. 
+  32-bit unregistered. 
+Done. 
