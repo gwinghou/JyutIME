@@ -11,7 +11,7 @@
 
 # 参考与引用
 * [OpenCC / 開放中文轉換](https://github.com/BYVoid/OpenCC)
-* [rime-weasel] (https://github.com/rime/weasel)
+* [rime-weasel](https://github.com/rime/weasel)
 * [rime-jyutping](https://https://github.com/rime/rime-jyutping)
 
 
