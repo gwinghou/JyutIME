@@ -144,6 +144,7 @@ private:
 
     // ---------------- 内部工具 ----------------
     bool ProcessKey(WPARAM vk, bool apply);   // 按键处理;apply=false 仅询问不改变状态
+    void HandleShiftKeyUp(ITfContext* pic);    // Shift 松开:判断是不是"单击",OnTestKeyUp/OnKeyUp 共用
     void ToggleEnglishMode(ITfContext* pic);  // 切换中/英(Shift 单击/语言栏按钮共用)
     void DoLookup();                          // 根据 m_input 查词典
     void LearnChoice(const std::wstring& word,

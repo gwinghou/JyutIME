@@ -266,11 +266,34 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOO
     return S_OK;
 }
 
-STDMETHODIMP CTextService::OnTestKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* pfEaten)
+/*==============================================================================
+ * HandleShiftKeyUp —— Shift 松开:判断是不是"单击",是就切换中/英
+ *
+ * OnTestKeyUp 和 OnKeyUp 都调用这段逻辑。按 TSF 的规则,程序只有在 OnTestKeyUp
+ * 回答"要这个键"之后才会再调 OnKeyUp;本输入法从不吞 Shift,所以按规则写的程序
+ * (新版微信等)只会调 OnTestKeyUp。m_fShiftDown 保证无论来几次都只切换一次。
+ *============================================================================*/
+void CTextService::HandleShiftKeyUp(ITfContext* pic)
+{
+    if (!m_fShiftDown)                      // 已经处理过,不再切第二次
+        return;
+
+    // 单击 Shift(按下到松开没有按过别的键)= 切换中/英
+    bool toggle = !m_fShiftConsumed &&
+                  (GetTickCount() - m_dwShiftDownTick) < 400;
+    m_fShiftDown = false;
+    if (toggle)
+        ToggleEnglishMode(pic);
+}
+
+STDMETHODIMP CTextService::OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPARAM, BOOL* pfEaten)
 {
     if (pfEaten == nullptr)
         return E_POINTER;
     *pfEaten = FALSE;
+
+    if (wParam == VK_SHIFT)
+        HandleShiftKeyUp(pic);
     return S_OK;
 }
 
@@ -280,16 +303,9 @@ STDMETHODIMP CTextService::OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM, BOOL*
         return E_POINTER;
     *pfEaten = FALSE;
 
-    // 单击 Shift(按下到松开没有按过别的键)= 切换中/英
-    // OnTestKeyUp / OnKeyUp 可能都被调用,也可能只调一个;m_fShiftDown 保证只切一次
-    if (wParam == VK_SHIFT && m_fShiftDown)
-    {
-        bool toggle = !m_fShiftConsumed &&
-                      (GetTickCount() - m_dwShiftDownTick) < 400;
-        m_fShiftDown = false;
-        if (toggle)
-            ToggleEnglishMode(pic);
-    }
+    // 和 OnTestKeyUp 共用同一段逻辑;先到的那次负责切换,后到的那次什么都不做
+    if (wParam == VK_SHIFT)
+        HandleShiftKeyUp(pic);
     return S_OK;
 }
 
