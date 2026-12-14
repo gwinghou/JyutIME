@@ -14,6 +14,8 @@
 * [rime-weasel](https://github.com/rime/weasel)
 * [rime-jyutping](https://https://github.com/rime/rime-jyutping)
 
+# 联系我们
+**粤拼输入法QQ群：796605788**
 
 ---
 
