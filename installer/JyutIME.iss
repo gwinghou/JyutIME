@@ -1,4 +1,4 @@
-; JyutIME 粤拼输入法的 Inno Setup 安装脚本
+; JyutIME 实用粤拼输入法的 Inno Setup 安装脚本
 ; 用法:用 "Inno Setup Compiler" 打开本文件,Build -> Compile
 ; 前提:已编译好 Release|x64 和 Release|Win32
 
@@ -8,7 +8,7 @@
 [Setup]
 ; 唯一标识,升级安装靠它认出"已装过",发布后不要改
 AppId=JyutIME_Jyutping
-AppName={#MyAppName} 粤拼输入法
+AppName={#MyAppName} 实用粤拼输入法
 AppVersion={#MyAppVersion}
 AppPublisher=JyutIME
 VersionInfoVersion={#MyAppVersion}.0
@@ -61,6 +61,6 @@ Filename: "{win}\explorer.exe"; Parameters: "ms-settings:regionlanguage"; Descri
 Filename: "{app}\JyutIMEConfig.exe"; Description: "打开 JyutIME 设置"; Flags: postinstall nowait skipifsilent unchecked
 
 [Messages]
-FinishedLabel=安装完成。还差一步才能打字:在“语言和区域”设置里打开“中文(简体,中国)”的语言选项,添加键盘“JyutIME 粤拼输入法”。
+FinishedLabel=安装完成。还差一步才能打字:在“语言和区域”设置里打开“中文(简体,中国)”的语言选项,添加键盘“JyutIME 实用粤拼输入法”。
 ApplicationsFound=以下程序正在使用 JyutIME,升级前必须关闭它们。%n%n它们会被强制关闭,未保存的内容会丢失。请先保存手头的工作,再决定是否继续。
 ApplicationsFound2=以下程序正在使用 JyutIME,升级前必须关闭它们。%n%n它们会被强制关闭,未保存的内容会丢失。请先保存手头的工作,再决定是否继续。

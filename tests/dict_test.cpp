@@ -86,6 +86,23 @@ static void ExpectAt(const wchar_t* input, size_t index, const wchar_t* expect,
 }
 
 /*---------------------------------------------------------------------------
+ * 断言:候选列表第 index 名(0 起)的完整拼音(带声调)应为某串
+ * 用于"候选窗显示完整拼音"功能:拼音来自词典第二列(如 nei5 hou2)
+ *-------------------------------------------------------------------------*/
+static void ExpectPinyin(const wchar_t* input, size_t index, const wchar_t* expect,
+                         bool withMemory = false, const FuzzyRules* rules = &kNoFuzzy)
+{
+    std::vector<DictEntry> cands;
+    Dictionary::Instance().Lookup(input, cands, 200, withMemory, rules);
+    bool ok = index < cands.size() && cands[index].pinyin == expect;
+    wprintf(L"  [%ls] 第 %u 名的拼音应为 %-16ls : %-16ls  %ls\n",
+            input, (unsigned)(index + 1), expect,
+            index < cands.size() ? cands[index].pinyin.c_str() : L"(无)",
+            ok ? L"OK" : L"FAIL");
+    if (!ok) ++g_fail;
+}
+
+/*---------------------------------------------------------------------------
  * 断言:候选列表前 topN 名内应包含某词
  *-------------------------------------------------------------------------*/
 static void ExpectIn(const wchar_t* input, const wchar_t* expect, size_t topN,
@@ -284,14 +301,29 @@ int wmain(int argc, wchar_t** argv)
     ExpectAt(L"neihousikfaan", 0, L"你好食飯");  // 繁体模式拼繁体
     Settings::SetOutputTraditional(false);
 
+    // ---- 6b) 候选的完整拼音(带声调;候选窗的"显示完整拼音"选项用) ----
+    wprintf(L"\n[完整拼音]\n");
+    ExpectPinyin(L"nei", 0, L"nei5");                 // 你
+    ExpectPinyin(L"neihou", 0, L"nei5 hou2");         // 你好
+    ExpectPinyin(L"mgoi", 0, L"m4 goi1");             // 唔该
+    ExpectPinyin(L"neihousikfaan", 0, L"nei5 hou2 sik6 faan6");  // 整句:你好食饭
+
     // ---- 7) 记忆:上屏过的词提到第一,用户造词也能出 ----
     // (这几个断言要用记忆,显式传 withMemory=true)
     wprintf(L"\n[记忆]\n");
     Memory::Add("nei", L"\x5462");                 // 学:打 nei 时选了"呢"
     ExpectAt(L"nei", 0, L"\x5462", true);          // 记忆词升到第一
     ExpectAt(L"nei", 1, L"\x4F60", true);          // 原第一"你"退居第二
-    Memory::Add("neihou", L"\x4F60\x4F60");        // 学一条词库里没有的"用户造词"
+    Memory::Add("neihou", L"\x4F60\x4F60", L"nei5 nei5"); // 学用户造词,连同完整拼音
     ExpectAt(L"neihou", 0, L"\x4F60\x4F60", true); // 候选最前补出这个词
+    // 用户造词的拼音要和普通候选一样带声调(来自记忆里存的完整拼音)
+    ExpectPinyin(L"neihou", 0, L"nei5 nei5", true);
+
+    // 旧版记忆记录没有第四列拼音:按单字读音把拼音补出来
+    // ("泥泥"不在词典里;记忆键 neinei 切成 nei + nei,泥读 nei6)
+    Memory::Add("neinei", L"\u6CE5\u6CE5");
+    ExpectPinyin(L"neinei", 0, L"nei6 nei6", true);
+
     Memory::Clear();                               // 清空后恢复原排序
     ExpectAt(L"nei", 0, L"\x4F60");
     ExpectAt(L"neihou", 0, L"\x4F60\x597D");

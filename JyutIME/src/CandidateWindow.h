@@ -26,10 +26,14 @@ public:
 
     // 显示候选列表。
     //   items    —— 全部候选文本
+    //   pinyins  —— 每个候选的完整拼音(带声调,如 "nei5 hou2"),与 items 一一对应;
+    //               用户造词等没有读音的可留空字符串
     //   sel      —— 高亮候选的下标(全局)
     //   pageSize —— 每页显示多少个(在"JyutIME 设置"里可改,1~9)
     //   anchor   —— 锚点矩形(屏幕坐标),一般取文字插入点,窗口显示在它下方
-    void Show(const std::vector<std::wstring>& items, size_t sel,
+    // 拼音显不显示由"外观"页的设置决定(读 Settings::ShowPinyin() 现读)
+    void Show(const std::vector<std::wstring>& items,
+              const std::vector<std::wstring>& pinyins, size_t sel,
               int pageSize, const RECT& anchor);
 
     // 显示一个小提示(如"中"/"英"),约 1 秒后自动消失
@@ -65,6 +69,7 @@ private:
 
     // 候选数据
     std::vector<std::wstring> items_;
+    std::vector<std::wstring> pinyins_;     // 每个候选的完整拼音(与 items_ 平行)
     size_t      sel_ = 0;
     size_t      pageStart_ = 0;
     int         pageSize_ = 9;            // 每页候选个数(来自设置)

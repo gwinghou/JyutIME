@@ -20,6 +20,7 @@ static const int kMargin   = 6;   // 窗口四周边距
 static const int kCellPadX = 8;   // 每格左右内边距
 static const int kCellPadY = 5;   // 每格上下内边距
 static const int kNumGap   = 8;   // 序号与候选词之间的间隔
+static const int kPinyinGap = 8;  // 候选词与拼音之间的间隔
 static const int kCellGap  = 6;   // 相邻两格之间的间隔
 static const int kRound    = 6;   // 圆角半径
 
@@ -37,6 +38,27 @@ static const COLORREF kClrHiBg       = RGB(0, 120, 215);
 static const COLORREF kClrHiText     = RGB(255, 255, 255);
 static const COLORREF kClrHiNum      = RGB(200, 225, 255);
 static const COLORREF kClrPageText   = RGB(150, 150, 150);
+static const COLORREF kClrPinyin     = RGB(120, 120, 120);   // 候选词后面的拼音
+static const COLORREF kClrHiPinyin   = RGB(205, 225, 255);   // 高亮项的拼音(浅蓝白)
+
+/*---------------------------------------------------------------------------
+ * 候选格中"候选词 + (可选)拼音"的总宽度(不含序号/左右内边距)
+ * showPy 为真且拼音非空时才加上"间隔 + 拼音宽度"
+ *-------------------------------------------------------------------------*/
+static int BlockWidth(HDC dc, const std::wstring& word, const std::wstring& py,
+                      bool showPy)
+{
+    SIZE sz = { 0, 0 };
+    GetTextExtentPoint32W(dc, word.c_str(), (int)word.size(), &sz);
+    int w = sz.cx;
+    if (showPy && !py.empty())
+    {
+        SIZE sp = { 0, 0 };
+        GetTextExtentPoint32W(dc, py.c_str(), (int)py.size(), &sp);
+        w += kPinyinGap + sp.cx;
+    }
+    return w;
+}
 
 /*==============================================================================
  * 构造/析构
@@ -103,7 +125,8 @@ void CandidateWindow::CreateFontIfNeed()
 /*==============================================================================
  * Show —— 显示候选列表
  *============================================================================*/
-void CandidateWindow::Show(const std::vector<std::wstring>& items, size_t sel,
+void CandidateWindow::Show(const std::vector<std::wstring>& items,
+                           const std::vector<std::wstring>& pinyins, size_t sel,
                            int pageSize, const RECT& anchor)
 {
     if (!EnsureCreated())
@@ -112,6 +135,7 @@ void CandidateWindow::Show(const std::vector<std::wstring>& items, size_t sel,
     toastMode_ = false;
     KillTimer(hwnd_, kToastTimerId);
     items_    = items;
+    pinyins_  = pinyins;
     sel_      = sel;
     pageSize_ = (pageSize >= 1 && pageSize <= 9) ? pageSize : 9;  // 非法值回 9
 
@@ -189,6 +213,7 @@ void CandidateWindow::LayoutAndSize(const RECT& anchor)
     // ---- 逐格测量(横排/竖排由"外观"页的设置决定) ----
     cellRects_.clear();
     const bool vertical = !toastMode_ && Settings::CandidateVertical();
+    const bool showPy   = !toastMode_ && Settings::ShowPinyin();  // 外观页设置:显示完整拼音
     int x = kMargin, y = kMargin, rowH = 0;
     wchar_t num[8];
 
@@ -211,7 +236,10 @@ void CandidateWindow::LayoutAndSize(const RECT& anchor)
             GetTextExtentPoint32W(mem, num, (int)wcslen(num), &szNum);
             GetTextExtentPoint32W(mem, items_[i].c_str(), (int)items_[i].size(), &szText);
 
-            int w = kCellPadX + szNum.cx + kNumGap + szText.cx + kCellPadX;
+            // 拼音显示时,格子宽度要算上"词 + 间隔 + 拼音"
+            const std::wstring& py = (i < pinyins_.size()) ? pinyins_[i] : std::wstring();
+            int blockW = BlockWidth(mem, items_[i], py, showPy);
+            int w = kCellPadX + szNum.cx + kNumGap + blockW + kCellPadX;
             int h = (szNum.cy > szText.cy ? szNum.cy : szText.cy) + 2 * kCellPadY;
             widths.push_back(w);
             heights.push_back(h);
@@ -237,7 +265,10 @@ void CandidateWindow::LayoutAndSize(const RECT& anchor)
             GetTextExtentPoint32W(mem, num, (int)wcslen(num), &szNum);
             GetTextExtentPoint32W(mem, items_[i].c_str(), (int)items_[i].size(), &szText);
 
-            int w = kCellPadX + szNum.cx + kNumGap + szText.cx + kCellPadX;
+            // 拼音显示时,格子宽度要算上"词 + 间隔 + 拼音"
+            const std::wstring& py = (i < pinyins_.size()) ? pinyins_[i] : std::wstring();
+            int blockW = BlockWidth(mem, items_[i], py, showPy);
+            int w = kCellPadX + szNum.cx + kNumGap + blockW + kCellPadX;
             int h = (szNum.cy > szText.cy ? szNum.cy : szText.cy) + 2 * kCellPadY;
 
             RECT rc = { x, y, x + w, y + h };
@@ -353,11 +384,23 @@ void CandidateWindow::DrawItems(HDC hdc, const RECT& rcClient)
         // 候选词
         SIZE szNum = { 0, 0 };
         GetTextExtentPoint32W(hdc, num, (int)wcslen(num), &szNum);
-        RECT rcText = { rc.left + kCellPadX + szNum.cx + kNumGap,
-                        rc.top, rc.right - kCellPadX, rc.bottom };
+        SIZE szWord = { 0, 0 };
+        GetTextExtentPoint32W(hdc, items_[idx].c_str(), (int)items_[idx].size(), &szWord);
+        const int textLeft = rc.left + kCellPadX + szNum.cx + kNumGap;
+        RECT rcText = { textLeft, rc.top, rc.right - kCellPadX, rc.bottom };
         SetTextColor(hdc, hi ? kClrHiText : kClrText);
         DrawTextW(hdc, items_[idx].c_str(), -1, &rcText,
                   DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+        // 候选词后面的完整拼音(灰色,如 "識 sik1";"外观"页可开关)
+        if (Settings::ShowPinyin() && idx < pinyins_.size() && !pinyins_[idx].empty())
+        {
+            RECT rcPy = { textLeft + szWord.cx + kPinyinGap,
+                          rc.top, rc.right - kCellPadX, rc.bottom };
+            SetTextColor(hdc, hi ? kClrHiPinyin : kClrPinyin);
+            DrawTextW(hdc, pinyins_[idx].c_str(), -1, &rcPy,
+                      DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        }
     }
 
     // 右下角小字显示页码 "2/7"

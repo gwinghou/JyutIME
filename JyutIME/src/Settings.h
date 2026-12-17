@@ -35,6 +35,13 @@ namespace Settings
     // 保存候选窗排列。
     bool SetCandidateVertical(bool vertical);
 
+    // 候选词后面是否显示完整拼音(声母、韵母、声调数字,如 "你好 nei5 hou2")。
+    // false = 不显示(默认);true = 显示(在"外观"页设置)
+    bool ShowPinyin();
+
+    // 保存"候选词显示完整拼音"设置。
+    bool SetShowPinyin(bool enable);
+
     // 全角/半角:false = 半角(默认),true = 全角(字母/数字/空格上屏为全角)
     bool FullWidth();
 

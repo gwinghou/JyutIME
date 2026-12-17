@@ -239,19 +239,33 @@ bool Dictionary::LoadFromText(const char* utf8Text, size_t bytes)
 
             std::wstring word = text.substr(pos, tab1 - pos);
 
-            // 把粤拼变成纯小写字母键:"nei hou" / "nei'hou" -> "neihou"
+            // 拼音列同时做两件事:
+            //   1) 原样(带声调数字、音节间空格)留作"完整拼音"显示,如 "nei5 hou2"
+            //   2) 去掉声调数字和分隔符,做成纯小写字母的匹配键,如 "neihou"
+            std::wstring pinyin;
+            pinyin.reserve(pyEnd - tab1);
             std::string key;
             key.reserve(pyEnd - tab1);
             bool valid = true;
             for (size_t i = tab1 + 1; i < pyEnd; ++i)
             {
                 wchar_t c = text[i];
-                if (c == L' ' || c == L'\'')
-                    continue;                       // 音节分隔符,忽略
                 if (c >= L'A' && c <= L'Z')
                     c = c - L'A' + L'a';
-                if (c >= L'a' && c <= L'z')
+                if (c == L' ' || c == L'\'')
+                {
+                    // 音节分隔符:匹配键不要,显示时留一个空格隔开音节
+                    pinyin.push_back(L' ');
+                }
+                else if (c >= L'0' && c <= L'9')
+                {
+                    pinyin.push_back(c);            // 声调数字只用于显示,不参与匹配
+                }
+                else if (c >= L'a' && c <= L'z')
+                {
                     key.push_back((char)c);
+                    pinyin.push_back(c);
+                }
                 else
                 {
                     valid = false;                  // 非法字符,整行丢弃
@@ -268,6 +282,7 @@ bool Dictionary::LoadFromText(const char* utf8Text, size_t bytes)
                 DictEntry e;
                 e.word     = std::move(word);
                 e.wordSimp = std::move(simp);
+                e.pinyin   = std::move(pinyin);
                 e.key      = std::move(key);
                 e.ckey     = Canon(e.key, FuzzyRules::AllOn());  // 模糊归一键(全规则)
                 e.score    = 0;
@@ -341,6 +356,24 @@ void Dictionary::Build()
                 return a.key == b.key && a.word == b.word;
             }),
         entries_.end());
+
+    // ---- 4b) 单字读音索引:给"用户造词显示拼音"用(见 UserWordPinyin) ----
+    //   汉字(码位) -> 这个字的所有单字词条;同一个字可能有几个读音(多行)
+    singles_.clear();
+    for (const DictEntry& e : entries_)
+    {
+        if (CodePointCount(e.word) != 1)
+            continue;                              // 只要单字
+        size_t i = 0;
+        uint32_t cp = NextCodePoint(e.word, i);
+        singles_[cp].push_back(&e);
+    }
+    for (auto& kv : singles_)
+    {
+        std::stable_sort(kv.second.begin(), kv.second.end(),
+            [](const DictEntry* a, const DictEntry* b)
+            { return a->score > b->score; });      // 常用读音排前面
+    }
 
     // ---- 5) 建"模糊归一键"索引:按 ckey 升序的指针表,模糊匹配时圈范围用 ----
     byCanon_.resize(entries_.size());
@@ -503,6 +536,108 @@ const DictEntry* Dictionary::FindPrefixWord(const std::string& letters,
 }
 
 /*==============================================================================
+ * UserWordPinyin —— 给用户造词拼出完整拼音
+ *
+ * 用户造词(如 3 秒内连续上屏"我""哋")在记忆里只有:
+ *     拼音键 "ngodei" + 词 "我哋"
+ * 没有词典里那种带声调、带音节空格的拼音。这里按"一个字一个音节"把键切开,
+ * 每个字从词典的单字条里挑一个和它匹配的读音(能用当前模糊规则对上就算),
+ * 再用动态规划找出能刚好用完整个键、总分最高的切法:
+ *     "ngodei" -> "ngo"+"dei" -> 我(ngo5) + 哋(dei6) -> "ngo5 dei6"
+ *
+ * 优先选"输入和词典拼写完全一致"的切法(得分里的 10000000 奖励),
+ * 其次看单字常用度;都行不通就返回空串,由调用方退回显示记忆键本身。
+ *============================================================================*/
+std::wstring Dictionary::UserWordPinyin(const std::wstring& word,
+                                        const std::string& key,
+                                        const FuzzyRules& f) const
+{
+    if (word.empty() || key.empty())
+        return std::wstring();
+
+    // 词按码点拆成一个个字
+    std::vector<uint32_t> chars;
+    for (size_t i = 0; i < word.size();)
+        chars.push_back(NextCodePoint(word, i));
+    const size_t n = chars.size();
+
+    // 每个字都得有单字读音,否则拼不出来
+    std::vector<std::vector<const DictEntry*>> readings(n);
+    for (size_t i = 0; i < n; ++i)
+    {
+        auto it = singles_.find(chars[i]);
+        if (it == singles_.end() || it->second.empty())
+            return std::wstring();
+        readings[i] = it->second;
+    }
+
+    const long long kBad = -1;
+    const size_t m = key.size();
+    // dp[i][j]:前 i 个字刚好用完 key 的前 j 个字母时的最高分
+    std::vector<std::vector<long long>> dp(n + 1, std::vector<long long>(m + 1, kBad));
+    std::vector<std::vector<int>> pickRead(n + 1, std::vector<int>(m + 1, -1));
+    std::vector<std::vector<int>> pickLen(n + 1, std::vector<int>(m + 1, -1));
+    dp[0][0] = 0;
+
+    for (size_t i = 0; i < n; ++i)
+    {
+        for (size_t j = 0; j <= m; ++j)
+        {
+            if (dp[i][j] == kBad)
+                continue;
+            for (size_t r = 0; r < readings[i].size(); ++r)
+            {
+                const DictEntry* e = readings[i][r];
+                // 这个读音可能对上从 j 开始的多长一段?
+                // 模糊音会让长度不一样(kw->k、aa->a),所以逐一比归一键
+                for (size_t len = 1; len <= 6 && j + len <= m; ++len)
+                {
+                    const std::string seg = key.substr(j, len);
+                    const bool exact = (seg == e->key);
+                    if (!exact && Canon(seg, f) != Canon(e->key, f))
+                        continue;
+                    const long long score = dp[i][j] + e->score
+                                          + (exact ? 10000000 : 0);
+                    if (score > dp[i + 1][j + len])
+                    {
+                        dp[i + 1][j + len] = score;
+                        pickRead[i + 1][j + len] = (int)r;
+                        pickLen[i + 1][j + len]  = (int)len;
+                    }
+                }
+            }
+        }
+    }
+    if (dp[n][m] == kBad)
+        return std::wstring();                 // 切不出来
+
+    // 从结尾往回还原每个字的读音
+    std::vector<std::wstring> parts(n);
+    size_t i = n, j = m;
+    while (i > 0)
+    {
+        const int r = pickRead[i][j];
+        const int len = pickLen[i][j];
+        if (r < 0 || len <= 0)
+            return std::wstring();
+        parts[i - 1] = readings[i - 1][(size_t)r]->pinyin;
+        j -= (size_t)len;
+        --i;
+    }
+
+    std::wstring out;
+    for (size_t k = 0; k < parts.size(); ++k)
+    {
+        if (parts[k].empty())
+            return std::wstring();
+        if (k > 0)
+            out.push_back(L' ');               // 字与字之间用空格隔开读完
+        out += parts[k];
+    }
+    return out;
+}
+
+/*==============================================================================
  * BuildSentence —— 长句造句:把整句拼音切成词典里的词,拼出整句
  *
  * 贪心"长词优先"切分;最后一段允许是某个词的前缀(最后一个词没打完
@@ -511,7 +646,7 @@ const DictEntry* Dictionary::FindPrefixWord(const std::string& letters,
  *============================================================================*/
 bool Dictionary::BuildSentence(const std::string& norm, const FuzzyRules& f,
                                std::wstring& trad, std::wstring& simp,
-                               size_t* typedChars) const
+                               size_t* typedChars, std::wstring* pinyin) const
 {
     std::vector<const DictEntry*> pieces;
     size_t pos = 0;
@@ -565,6 +700,12 @@ bool Dictionary::BuildSentence(const std::string& norm, const FuzzyRules& f,
     {
         trad += e->word;
         simp += e->wordSimp;
+        if (pinyin != nullptr)
+        {
+            if (!pinyin->empty() && !e->pinyin.empty())
+                pinyin->push_back(L' ');     // 词与词之间用空格分开,便于看读音
+            pinyin->append(e->pinyin);
+        }
     }
     return true;
 }
@@ -672,7 +813,10 @@ void Dictionary::Lookup(const wchar_t* input,
         });
 
     for (const Hit& h : exact)
+    {
         out.push_back(*h.e);
+        out.back().inLen = norm.size();         // 正好对上整个输入:记下"用掉了全部字母"(见 TextService 的 LearnChoice)
+    }
     for (const Hit& h : prefix)
     {
         if (out.size() >= maxOut)
@@ -686,7 +830,8 @@ void Dictionary::Lookup(const wchar_t* input,
     //     剩下的字母留在组合串里继续打(见 TextService 的 PartialRest)。
     if (out.size() < maxOut)
     {
-        std::vector<const DictEntry*> singles;
+        struct Single { const DictEntry* e; size_t len; };  // 单字词条 + 它对应输入开头几个字母
+        std::vector<Single> singles;
         const size_t kLeadCap = 6;             // 开头最多按 6 个字母算(约 1~2 个音节)
         const size_t maxLead = norm.size() < kLeadCap ? norm.size() : kLeadCap;
 
@@ -710,31 +855,40 @@ void Dictionary::Lookup(const wchar_t* input,
                     continue;
                 if (e->word.size() != 1)       // 只要单字
                     continue;
-                singles.push_back(e);
+                // 同一个字可能在几个长度上都对得上(如开了 aa 模糊时,"ma" 和 "maa" 都对得上"妈"):
+                // 先记最早对上的长度;之后遇到输入和词典拼写一模一样的长度,就改用它
+                const auto same = std::find_if(singles.begin(), singles.end(),
+                    [e](const Single& s) { return s.e == e; });
+                if (same == singles.end())
+                    singles.push_back({ e, len });
+                else if (head == e->key)        // 拼写和输入完全一致的长度更准
+                    same->len = len;
             }
         }
 
         // 常用的排前面
         std::stable_sort(singles.begin(), singles.end(),
-            [](const DictEntry* a, const DictEntry* b) { return a->score > b->score; });
-        for (const DictEntry* e : singles)
+            [](const Single& a, const Single& b) { return a.e->score > b.e->score; });
+        for (const Single& s : singles)
         {
             if (out.size() >= maxOut)
                 break;
-            out.push_back(*e);
+            out.push_back(*s.e);
+            out.back().inLen = s.len;         // 选它时用掉输入开头 len 个字母(见 TextService 的 PartialRest)
         }
     }
 
     // ---- 5) 长句候选:整句切成词典里的词,各段取最佳候选拼成一句话 ----
     // 例如打 "neihousikfaan" -> 切成 "neihou"+"sikfaan" -> 句子"你好食饭",
     // 排在候选最前,空格一下就整句上屏(见 BuildSentence)
-    std::wstring sentTrad, sentSimp;
+    std::wstring sentTrad, sentSimp, sentPinyin;
     size_t typedChars = 0;                       // 这次输入覆盖了几个字(过滤超长候选用)
-    if (BuildSentence(norm, fz, sentTrad, sentSimp, &typedChars))
+    if (BuildSentence(norm, fz, sentTrad, sentSimp, &typedChars, &sentPinyin))
     {
         DictEntry sent;
         sent.word     = std::move(sentTrad);
         sent.wordSimp = std::move(sentSimp);
+        sent.pinyin   = std::move(sentPinyin);
         sent.score    = 0;
         sent.order    = 0;
         out.insert(out.begin(), std::move(sent));   // 句子候选排最前
@@ -743,18 +897,44 @@ void Dictionary::Lookup(const wchar_t* input,
     // ---- 6) 记忆:上屏过的常用词提到最前;词库里没有的"用户造词"也补进来 ----
     // (上屏时由 TextService::LearnChoice 记次数,存储见 Memory.h;
     //  withMemory=false 供测试用:记忆是跨进程实时同步的,测试要排除干扰)
-    const std::vector<std::pair<std::wstring, int>> memWords =
-        withMemory ? Memory::Get(norm) : std::vector<std::pair<std::wstring, int>>();
+    //
+    // 模糊音:记忆的输入键是"当时打的字母"(打 wan 选"还"记的是 wan;更早的版本记的是
+    // 词典拼写 waan),精确查找对不上拼写不同的输入。所以开了模糊音时,除了精确命中,
+    // 再把"按当前模糊规则算同音"的记忆也取出来(打 waanzansi 也能出打 wanzansi 学过的词),
+    // 排在精确命中的后面。没开模糊音时照旧精确查找。
+    std::vector<Memory::Record> memWords, memAlike;
+    if (withMemory)
+    {
+        if (fuzzy)
+        {
+            for (const Memory::Record& r : Memory::All())
+            {
+                if (r.key == norm)
+                    memWords.push_back(r);
+                else if (Canon(r.key, fz) == wantKey)
+                    memAlike.push_back(r);
+            }
+            // 同音的记忆可能来自几个拼写不同的键:合起来仍按上屏次数降序
+            std::stable_sort(memAlike.begin(), memAlike.end(),
+                [](const Memory::Record& a, const Memory::Record& b)
+                { return a.count > b.count; });
+            memWords.insert(memWords.end(), memAlike.begin(), memAlike.end());
+        }
+        else
+        {
+            memWords = Memory::GetRecords(norm);
+        }
+    }
     if (!memWords.empty())
     {
         std::vector<DictEntry> front;
         for (const auto& mw : memWords)                  // 上屏次数多的在前
         {
-            // 候选里已经有这个词:挪到最前
+            // 候选里已经有这个词:挪到最前(拼音沿用词典里的)
             size_t at = out.size();
             for (size_t i = 0; i < out.size(); ++i)
             {
-                if (out[i].word == mw.first || out[i].wordSimp == mw.first)
+                if (out[i].word == mw.word || out[i].wordSimp == mw.word)
                 {
                     at = i;
                     break;
@@ -767,10 +947,19 @@ void Dictionary::Lookup(const wchar_t* input,
             }
             else
             {
-                // 候选里没有:是"用户造词"(人名/公司名等),补一条
+                // 候选里没有:是"用户造词"(人名/公司名等),补一条。
+                // 拼音优先用记忆里存的完整拼音(上屏那个候选的读音,带声调);
+                // 旧记录没有拼音,就按单字读音给这个词拼出来(如 "我哋" -> ngo5 dei6);
+                // 实在拼不出(带英文/生僻字),再退回显示记忆里的拼音键。
                 DictEntry ne;
-                ne.word     = mw.first;
-                ne.wordSimp = mw.first;
+                ne.word     = mw.word;
+                ne.wordSimp = mw.word;
+                if (!mw.pinyin.empty())
+                    ne.pinyin = mw.pinyin;
+                else
+                    ne.pinyin = UserWordPinyin(mw.word, mw.key, fz);
+                if (ne.pinyin.empty())
+                    ne.pinyin = std::wstring(mw.key.begin(), mw.key.end());
                 ne.score    = 0;
                 ne.order    = 0;
                 front.push_back(std::move(ne));

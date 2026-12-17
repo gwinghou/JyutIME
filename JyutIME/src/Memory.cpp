@@ -1,4 +1,4 @@
-﻿/*==============================================================================
+/*==============================================================================
  * Memory.cpp —— 记忆功能的实现
  *
  * 存储:进程内缓存一张表 + 注册表持久化(REG_MULTI_SZ,见 Memory.h 格式)。
@@ -20,8 +20,16 @@
 
 namespace
 {
-    // key(归一拼音字母) -> [(词, 上屏次数)];每个 key 内按次数降序
-    using WordList = std::vector<std::pair<std::wstring, int>>;
+    // 一条记忆:词 + 上屏次数 + 完整拼音(第四列,旧记录可能为空)
+    struct Member
+    {
+        std::wstring word;
+        int          count = 0;
+        std::wstring pinyin;
+    };
+
+    // key(归一拼音字母) -> 该拼音上屏过的词;每个 key 内按次数降序
+    using WordList = std::vector<Member>;
     using Store    = std::map<std::string, WordList>;
 
     Store        g_store;       // 进程内缓存
@@ -73,12 +81,14 @@ namespace
                     std::wstring line(p);
                     p += line.size() + 1;
 
-                    // 每行:"key <TAB> word <TAB> count"
+                    // 每行:"key <TAB> word <TAB> count [<TAB> pinyin]"
                     size_t t1 = line.find(L'\t');
                     size_t t2 = (t1 == std::wstring::npos) ? std::wstring::npos
                                                            : line.find(L'\t', t1 + 1);
                     if (t1 == std::wstring::npos || t2 == std::wstring::npos)
                         continue;
+                    size_t t3 = line.find(L'\t', t2 + 1);   // 第四列(旧记录没有)
+                    size_t countEnd = (t3 == std::wstring::npos) ? line.size() : t3;
 
                     // 键只是 ASCII 字母,逐字符收窄(避免 MSVC C4244 告警)
                     std::string key;
@@ -86,9 +96,11 @@ namespace
                     for (size_t i = 0; i < t1; ++i)
                         key.push_back((char)line[i]);
                     std::wstring word  = line.substr(t1 + 1, t2 - t1 - 1);
-                    int count = _wtoi(line.c_str() + t2 + 1);
+                    int count = _wtoi(line.substr(t2 + 1, countEnd - t2 - 1).c_str());
+                    std::wstring pinyin = (t3 == std::wstring::npos)
+                                          ? std::wstring() : line.substr(t3 + 1);
                     if (!key.empty() && !word.empty() && count > 0)
-                        g_store[key].push_back(std::make_pair(word, count));
+                        g_store[key].push_back(Member{ word, count, pinyin });
                 }
             }
         }
@@ -97,8 +109,7 @@ namespace
         // 每个 key 内按次数降序,让 Get 直接返回即可
         for (auto& kv : g_store)
             std::stable_sort(kv.second.begin(), kv.second.end(),
-                [](const std::pair<std::wstring, int>& a,
-                   const std::pair<std::wstring, int>& b) { return a.second > b.second; });
+                [](const Member& a, const Member& b) { return a.count > b.count; });
     }
 
     /*---------------------------------------------------------------------------
@@ -121,15 +132,15 @@ namespace
      *-------------------------------------------------------------------------*/
     void SaveLocked()
     {
-        // 摊平成三元组列表,按次数降序排好后截断
-        std::vector<std::tuple<std::string, std::wstring, int>> all;
+        // 摊平成记录列表,按次数降序排好后截断
+        std::vector<std::tuple<std::string, std::wstring, int, std::wstring>> all;
         for (const auto& kv : g_store)
-            for (const auto& wc : kv.second)
-                all.push_back(std::make_tuple(kv.first, wc.first, wc.second));
+            for (const Member& m : kv.second)
+                all.push_back(std::make_tuple(kv.first, m.word, m.count, m.pinyin));
 
         std::sort(all.begin(), all.end(),
-            [](const std::tuple<std::string, std::wstring, int>& a,
-               const std::tuple<std::string, std::wstring, int>& b)
+            [](const std::tuple<std::string, std::wstring, int, std::wstring>& a,
+               const std::tuple<std::string, std::wstring, int, std::wstring>& b)
             { return std::get<2>(a) > std::get<2>(b); });
 
         if (all.size() > kMaxEntries)
@@ -143,6 +154,8 @@ namespace
                                              std::get<0>(e).end())
                               + L"\t" + std::get<1>(e)
                               + L"\t" + std::to_wstring(std::get<2>(e));
+            if (!std::get<3>(e).empty())
+                line += L"\t" + std::get<3>(e);        // 第四列:完整拼音
             buf.insert(buf.end(), line.begin(), line.end());
             buf.push_back(L'\0');
         }
@@ -162,7 +175,7 @@ namespace
         g_store.clear();
         for (const auto& e : all)
             g_store[std::get<0>(e)].push_back(
-                std::make_pair(std::get<1>(e), std::get<2>(e)));
+                Member{ std::get<1>(e), std::get<2>(e), std::get<3>(e) });
         QueryKeyTime(g_syncTime);
     }
 }
@@ -175,16 +188,54 @@ std::vector<std::pair<std::wstring, int>> Memory::Get(const std::string& key)
     std::lock_guard<std::mutex> guard(g_lock);
     SyncLocked();                              // 别处学了新词就先同步
 
+    std::vector<std::pair<std::wstring, int>> result;
     auto it = g_store.find(key);
-    if (it == g_store.end())
-        return WordList();
-    return it->second;
+    if (it != g_store.end())
+    {
+        for (const Member& m : it->second)
+            result.push_back(std::make_pair(m.word, m.count));
+    }
+    return result;
+}
+
+/*==============================================================================
+ * Memory::GetRecords —— 取记忆记录(含完整拼音,按次数降序)
+ *============================================================================*/
+std::vector<Memory::Record> Memory::GetRecords(const std::string& key)
+{
+    std::lock_guard<std::mutex> guard(g_lock);
+    SyncLocked();                              // 别处学了新词就先同步
+
+    std::vector<Record> result;
+    auto it = g_store.find(key);
+    if (it != g_store.end())
+    {
+        for (const Member& m : it->second)
+            result.push_back(Record{ key, m.word, m.count, m.pinyin });
+    }
+    return result;
+}
+
+/*==============================================================================
+ * Memory::All —— 取全部记忆记录(给模糊音匹配用,见 Memory.h)
+ *============================================================================*/
+std::vector<Memory::Record> Memory::All()
+{
+    std::lock_guard<std::mutex> guard(g_lock);
+    SyncLocked();                              // 别处学了新词就先同步
+
+    std::vector<Record> all;
+    for (const auto& kv : g_store)
+        for (const Member& m : kv.second)
+            all.push_back(Record{ kv.first, m.word, m.count, m.pinyin });
+    return all;
 }
 
 /*==============================================================================
  * Memory::Add —— 记一次"这个拼音 -> 用户选了这个词"
  *============================================================================*/
-void Memory::Add(const std::string& key, const std::wstring& word)
+void Memory::Add(const std::string& key, const std::wstring& word,
+                 const std::wstring& pinyin)
 {
     if (key.empty() || word.empty())
         return;
@@ -194,22 +245,23 @@ void Memory::Add(const std::string& key, const std::wstring& word)
 
     WordList& list = g_store[key];
     bool found = false;
-    for (auto& wc : list)
+    for (Member& m : list)
     {
-        if (wc.first == word)                  // 这个词学过:次数 +1
+        if (m.word == word)                    // 这个词学过:次数 +1
         {
-            ++wc.second;
+            ++m.count;
+            if (!pinyin.empty())
+                m.pinyin = pinyin;             // 补上/更新完整拼音(旧记录原来为空)
             found = true;
             break;
         }
     }
     if (!found)
-        list.push_back(std::make_pair(word, 1));
+        list.push_back(Member{ word, 1, pinyin });
 
     // 次数变了,重新按降序排(保证 Get 返回的顺序就是候选提升顺序)
     std::stable_sort(list.begin(), list.end(),
-        [](const std::pair<std::wstring, int>& a,
-           const std::pair<std::wstring, int>& b) { return a.second > b.second; });
+        [](const Member& a, const Member& b) { return a.count > b.count; });
 
     SaveLocked();
 }

@@ -23,7 +23,7 @@ inline void DllRelease() { InterlockedDecrement(&g_dllRefCount); }
 /*---------------------------------------------------------------------------
  * 输入法常量
  *-------------------------------------------------------------------------*/
-#define JYUTIME_DESC        L"JyutIME 粤拼输入法"   // 显示名称
+#define JYUTIME_DESC        L"实用粤拼输入法"   // 显示名称(注册表里的输入法名称)
 #define JYUTIME_TIP_DESC    L"JyutIME Text Service" // COM 类描述(英文更稳妥)
 
 // 每页候选个数不再是编译期常量:由"JyutIME 设置"程序存进注册表,

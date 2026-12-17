@@ -27,7 +27,9 @@
 #pragma once
 
 #include <windows.h>
+#include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // 词典里的一个词条
@@ -35,10 +37,12 @@ struct DictEntry
 {
     std::wstring word;      // 词条文本(繁体,词典原样),如 L"你好"
     std::wstring wordSimp;  // 同一个词的简体,如 L"你好"(繁->简用 OpenCC 词表)
-    std::string  key;       // 粤拼连写(仅小写字母),如 "neihou"
+    std::wstring pinyin;    // 完整粤拼(带声调,音节用空格分开),如 L"nei5 hou2";用于候选窗显示
+    std::string  key;       // 粤拼连写(仅小写字母,无声调),如 "neihou"
     std::string  ckey;      // 模糊归一键(kw/gw、aa 系列全合并),如 "neihou"
     int          score;     // 常用度得分,越大越靠前
     int          order;     // 在词典文件里的原始顺序(得分相同时用来稳定排序)
+    size_t       inLen = 0; // 这个候选对应输入开头多少个字母(查词时填,见 Lookup 的第 3 段和 4b 段):正好对上整个输入的候选 = 输入长度;单字候选 = 它用掉的那几个字母;码比输入长的候选(如打 nei 出的"你好")和没有码的候选为 0
 };
 
 /*---------------------------------------------------------------------------
@@ -110,7 +114,8 @@ private:
      *-------------------------------------------------------------------------*/
     bool BuildSentence(const std::string& norm, const FuzzyRules& f,
                        std::wstring& trad, std::wstring& simp,
-                       size_t* typedChars = nullptr) const;   // typedChars:输入覆盖了几个字
+                       size_t* typedChars = nullptr,
+                       std::wstring* pinyin = nullptr) const;   // typedChars:输入覆盖了几个字;pinyin:整句完整粤拼
 
     // 找"拼音键恰好等于 letters"的词条(考虑模糊设置);找不到返回 nullptr。
     // 多个命中时返回常用度最高的一个。
@@ -122,7 +127,19 @@ private:
     const DictEntry* FindPrefixWord(const std::string& letters,
                                     const FuzzyRules& f) const;
 
+    // 给用户造词(记忆里学下来的词)按"单字读音"拼出完整拼音:
+    //   例:词"我哋"、记忆键"ngodei" -> "ngo5 dei6"。
+    //   把 key 切成和字数一样多的音节,每个字从词典单字条里挑读音
+    //   (按当前模糊规则比对);有完全一致的切法就优先它。
+    //   切不出来(生僻字/带英文等)返回空串,调用方再退回显示记忆键。
+    std::wstring UserWordPinyin(const std::wstring& word,
+                                const std::string& key,
+                                const FuzzyRules& f) const;
+
     std::vector<DictEntry> entries_;              // 全部词条,按 key 升序排列
     std::vector<const DictEntry*> byCanon_;       // 按 ckey 升序的索引(模糊匹配用)
+    // 单字读音索引:汉字(码位) -> 它的所有单字词条(按常用度降序),
+    // 用户造词拼拼音时用(见 UserWordPinyin)
+    std::unordered_map<uint32_t, std::vector<const DictEntry*>> singles_;
     bool   loaded_ = false;
 };

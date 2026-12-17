@@ -1,7 +1,12 @@
-﻿     正在建立程式庫 F:\aispace\jyutIME\x64\Release\JyutIME.lib 和物件 F:\aispace\jyutIME\x64\Release\JyutIME.exp
+﻿  Dictionary.cpp
+  LangBarButton.cpp
+  Memory.cpp
+  Register.cpp
+  TextService.cpp
+     正在建立程式庫 F:\aispace\jyutIME\x64\Release\JyutIME.lib 和物件 F:\aispace\jyutIME\x64\Release\JyutIME.exp
   正在產生程式碼
-  0 of 2079 functions ( 0.0%) were compiled, the rest were copied from previous compilation.
-    0 functions were new in current compilation
-    0 functions had inline decision re-evaluated but remain unchanged
+  340 of 2277 functions (14.9%) were compiled, the rest were copied from previous compilation.
+    200 functions were new in current compilation
+    201 functions had inline decision re-evaluated but remain unchanged
   已完成程式碼產生
   JyutIME.vcxproj -> F:\aispace\jyutIME\x64\Release\JyutIME.dll

@@ -148,7 +148,9 @@ private:
     void ToggleEnglishMode(ITfContext* pic);  // 切换中/英(Shift 单击/语言栏按钮共用)
     void DoLookup();                          // 根据 m_input 查词典
     void LearnChoice(const std::wstring& word,
-                     const std::string& key = std::string()); // 记忆:记住用户选了这个词
+                     const std::string& key = std::string(),
+                     size_t typedLen = 0,
+                     const std::wstring& pinyin = std::wstring()); // 记忆:记住用户选了这个词(连同完整拼音)
     void RequestFlush(ITfContext* pic);       // 请求一次编辑会话
     HRESULT FlushState(TfEditCookie ec, const FlushRequest& req); // 真正写文档
     HRESULT EnsureComposition(TfEditCookie ec, ITfContext* pic); // 开始组合
@@ -180,6 +182,7 @@ private:
     // 记忆:最近连续上屏的拼音和词(3 秒内连成"用户造词",见 LearnChoice)
     std::string   m_chainKey;
     std::wstring  m_chainWord;
+    std::wstring  m_chainPinyin;              // 连起来那个词各字的完整拼音(候选窗显示用)
     DWORD         m_chainTick = 0;
     FlushRequest::Op m_pendingOp = FlushRequest::Op::None; // 待写入文档的操作
 

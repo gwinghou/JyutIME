@@ -15,6 +15,7 @@ static const wchar_t* kValueTrad = L"TraditionalOutput";     // 上屏繁体(0/1
 static const wchar_t* kValueFont = L"FontSize";               // 候选窗字体大小
 static const wchar_t* kValueVertical = L"CandidateVertical";  // 候选窗排列(1=竖排)
 static const wchar_t* kValueFullWidth = L"FullWidth";         // 全角(1)/半角(0)
+static const wchar_t* kValueShowPinyin = L"ShowPinyin";       // 候选词显示完整拼音(1=显示)
 static const wchar_t* kValueFzKW = L"FuzzyKW";                // 模糊声母 k/kw
 static const wchar_t* kValueFzGW = L"FuzzyGW";                // 模糊声母 g/gw
 static const wchar_t* kValueFzAA = L"FuzzyAA";                // 模糊韵腹 a/aa 系列
@@ -125,6 +126,16 @@ bool Settings::CandidateVertical()
 bool Settings::SetCandidateVertical(bool vertical)
 {
     return WriteDword(kValueVertical, vertical ? 1 : 0);
+}
+
+bool Settings::ShowPinyin()
+{
+    return ReadDword(kValueShowPinyin, 0) != 0;
+}
+
+bool Settings::SetShowPinyin(bool enable)
+{
+    return WriteDword(kValueShowPinyin, enable ? 1 : 0);
 }
 
 bool Settings::FullWidth()

@@ -7,6 +7,7 @@
  *   B) 调用 DllRegisterServer 注册,验证:
  *        - COM 能按注册表创建输入法对象;
  *        - TSF 能发现语言配置文件(区分 HKLM/HKCU 注册是否有效);
+ *        - 候选窗"显示完整拼音"选项(窗口变宽);
  *   C) 报告结果。
  *
  * 编译(在 VS2019 开发者命令行里):
@@ -246,6 +247,8 @@ int wmain(int argc, wchar_t** argv)
     const bool saveNL   = Settings::FuzzyNL();
     const bool saveOE   = Settings::FuzzyOE();
     const bool saveNAS  = Settings::FuzzyNasal();
+    const bool saveShowPy = Settings::ShowPinyin();
+    Settings::SetShowPinyin(false);        // 先关掉,测试 19 再单独验证
     Settings::SetOutputTraditional(false);
     Settings::SetFuzzyKW(false);
     Settings::SetFuzzyGW(false);
@@ -500,6 +503,15 @@ int wmain(int argc, wchar_t** argv)
             CheckText(pCtx, tid,
                       (beforeSent + L"\x4F60\x597D\x98DF\x996D").c_str(),
                       L"长句:neihousikfaan+空格 => 你好食饭");
+
+            // 上屏时要把候选的完整拼音一起记进记忆(用户造词显示拼音要用)
+            bool pySaved = false;
+            for (const Memory::Record& r : Memory::All())
+                if (r.key == "neihousikfaan" &&
+                    r.word == L"\x4F60\x597D\x98DF\x996D" &&
+                    r.pinyin == L"nei5 hou2 sik6 faan6")
+                    pySaved = true;
+            Check(pySaved, L"记忆:上屏候选时连同完整拼音一起记录下来");
         }
 
         // ---- 测试 14:记忆(选过的词下次排第一) ----
@@ -598,6 +610,28 @@ int wmain(int argc, wchar_t** argv)
             SendKey(pSink, pCtx, VK_SHIFT);       // 切回中文
         }
 
+        // ---- 测试 19:候选窗显示完整拼音(外观页选项,改完立即生效) ----
+        {
+            Settings::SetShowPinyin(false);
+            MoveCaret(pCtx, tid, true);
+            SendText(pSink, pCtx, "nei");         // 你(nei5) 呢(nei1) 乜(mat1) ...
+            RECT rcOff = {};
+            HWND hCand = FindWindowW(L"JyutIME.CandidateWindow", nullptr);
+            GetWindowRect(hCand, &rcOff);
+            SendKey(pSink, pCtx, VK_ESCAPE);
+
+            Settings::SetShowPinyin(true);        // 打开:候选词后面多出拼音,窗口应变宽
+            MoveCaret(pCtx, tid, true);
+            SendText(pSink, pCtx, "nei");
+            RECT rcOn = {};
+            hCand = FindWindowW(L"JyutIME.CandidateWindow", nullptr);
+            GetWindowRect(hCand, &rcOn);
+            Check((rcOn.right - rcOn.left) > (rcOff.right - rcOff.left),
+                  L"显示完整拼音:候选窗变宽(每个候选后面带拼音)");
+            SendKey(pSink, pCtx, VK_ESCAPE);
+            Settings::SetShowPinyin(false);
+        }
+
         pTip->Deactivate();
         pSink->Release();
     }
@@ -692,6 +726,7 @@ int wmain(int argc, wchar_t** argv)
     Settings::SetFuzzyNL(saveNL);
     Settings::SetFuzzyOE(saveOE);
     Settings::SetFuzzyNasal(saveNAS);
+    Settings::SetShowPinyin(saveShowPy);
 
     wprintf(L"\n%s (失败 %d 项)\n", g_fail == 0 ? L"全部通过" : L"存在失败", g_fail);
     return g_fail == 0 ? 0 : 1;

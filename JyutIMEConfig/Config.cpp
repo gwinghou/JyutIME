@@ -4,7 +4,7 @@
  * 布局(参考"其他输入法"的设置窗口):
  *   左侧是分类侧边栏("常用" / "外观" / "关于"),点哪个分类,右侧就显示哪页:
  *     常用 —— 上屏字体(简体/繁体)、模糊拼音;
- *     外观 —— 每页显示候选个数、候选窗字体大小;
+ *     外观 —— 每页显示候选个数、候选窗字体大小、候选排列、候选词显示完整拼音;
  *     关于 —— 一个只读文本框,显示输入法简介。
  *   底部三个按钮:应用(保存不退出)、确定(保存并退出)、取消(不保存)。
  *
@@ -53,6 +53,7 @@
 #define IDC_LBL_LAYOUT 1020 // 标签"候选排列:"
 #define IDC_LANDSCAPE 1021  // 候选排列:横排(单选)
 #define IDC_VERTICAL  1022  // 候选排列:竖排(单选)
+#define IDC_SHOWPINYIN 1026 // 候选词后面显示完整拼音(复选)
 
 // "关于"页
 #define IDC_ABOUT     1019  // 只读多行文本框(显示简介)
@@ -87,9 +88,9 @@ static const int kPageCommon[] = {       // 常用:上屏字体 + 全角半角 +
     IDC_FUZZY_KW, IDC_FUZZY_GW, IDC_FUZZY_AA,
     IDC_FUZZY_NL, IDC_FUZZY_OE, IDC_FUZZY_NAS
 };
-static const int kPageAppearance[] = {   // 外观:候选个数 + 字体大小 + 排列
+static const int kPageAppearance[] = {   // 外观:候选个数 + 字体大小 + 排列 + 拼音显示
     IDC_LBL_COUNT, IDC_COUNT, IDC_LBL_FONT, IDC_FONTSIZE,
-    IDC_LBL_LAYOUT, IDC_LANDSCAPE, IDC_VERTICAL
+    IDC_LBL_LAYOUT, IDC_LANDSCAPE, IDC_VERTICAL, IDC_SHOWPINYIN
 };
 static const int kPageAbout[] = {        // 关于:一个文本框
     IDC_ABOUT
@@ -151,6 +152,10 @@ static void SaveAll(HWND hwnd)
     // 候选窗排列:横排 / 竖排
     Settings::SetCandidateVertical(
         IsDlgButtonChecked(hwnd, IDC_VERTICAL) == BST_CHECKED);
+
+    // 候选词后面是否显示完整拼音
+    Settings::SetShowPinyin(
+        IsDlgButtonChecked(hwnd, IDC_SHOWPINYIN) == BST_CHECKED);
 
     // 模糊拼音
     Settings::SetFuzzyKW(
@@ -319,6 +324,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                       hwnd, (HMENU)IDC_VERTICAL, nullptr, nullptr);
         CheckRadioButton(hwnd, IDC_LANDSCAPE, IDC_VERTICAL,
                          Settings::CandidateVertical() ? IDC_VERTICAL : IDC_LANDSCAPE);
+
+        // 候选词后面显示完整拼音(如:識 sik1 / 你好 nei5 hou2)
+        CreateWindowW(L"BUTTON", L"候选词后面显示完整拼音(带声调,如 識 sik1)",
+                      WS_CHILD | BS_AUTOCHECKBOX,
+                      175, 205, 360, 24,
+                      hwnd, (HMENU)IDC_SHOWPINYIN, nullptr, nullptr);
+        CheckDlgButton(hwnd, IDC_SHOWPINYIN,
+                       Settings::ShowPinyin() ? BST_CHECKED : BST_UNCHECKED);
 
         // ================= 右侧:第 3 页"关于"(先创建好,翻页时才显示) =================
         // 只读多行文本框。想改这里显示的内容,直接改下面这行字符串即可。
