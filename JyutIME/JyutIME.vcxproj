@@ -19,35 +19,41 @@
     </ProjectConfiguration>
   </ItemGroup>
   <PropertyGroup Label="Globals">
-    <VCProjectVersion>16.0</VCProjectVersion>
+    <!-- VS2017 工程版本标记;项目工具集统一使用 v141(VS2017),
+         VS2019 也可打开并按需安装 v141 工具集后编译。 -->
+    <VCProjectVersion>15.0</VCProjectVersion>
     <ProjectGuid>{C7A13BEF-D9A6-4B04-ADCF-6C2213F498DE}</ProjectGuid>
     <RootNamespace>JyutIME</RootNamespace>
-    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <!-- VS2017 不识别 "10.0" 这种自动选择最新 SDK 的写法(会报 MSB8036
+         "找不到 Windows SDK 版本 10.0"),必须填写本机已安装的具体 SDK 版本。
+         当前机器安装的是 10.0.19041.0;若在其他机器上用 VS2017 编译且只装了
+         别的 SDK,把这里改成对应版本(如 10.0.17763.0)即可。 -->
+    <WindowsTargetPlatformVersion>10.0.19041.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
     <ConfigurationType>DynamicLibrary</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
-    <PlatformToolset>v142</PlatformToolset>
+    <PlatformToolset>v141</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
     <ConfigurationType>DynamicLibrary</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
-    <PlatformToolset>v142</PlatformToolset>
+    <PlatformToolset>v141</PlatformToolset>
     <WholeProgramOptimization>true</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
     <ConfigurationType>DynamicLibrary</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
-    <PlatformToolset>v142</PlatformToolset>
+    <PlatformToolset>v141</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
     <ConfigurationType>DynamicLibrary</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
-    <PlatformToolset>v142</PlatformToolset>
+    <PlatformToolset>v141</PlatformToolset>
     <WholeProgramOptimization>true</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
@@ -89,6 +95,10 @@
       <AdditionalDependencies>user32.lib;gdi32.lib;ole32.lib;oleaut32.lib;uuid.lib;advapi32.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
+    <PostBuildEvent>
+      <Command>copy /Y "$(ProjectDir)jyutping.dict.bin" "$(OutDir)"</Command>
+      <Message>复制预编译词典 jyutping.dict.bin 到输出目录(缺失时先运行 tools\pack_dict.cmd)</Message>
+    </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
     <ClCompile>
@@ -111,9 +121,27 @@
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
     </Link>
+    <PostBuildEvent>
+      <Command>copy /Y "$(ProjectDir)jyutping.dict.bin" "$(OutDir)"</Command>
+      <Message>复制预编译词典 jyutping.dict.bin 到输出目录(缺失时先运行 tools\pack_dict.cmd)</Message>
+    </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="src\DictBuilder.cpp" />
     <ClCompile Include="src\Dictionary.cpp" />
+    <ClCompile Include="..\third_party\sqlite\sqlite3.c">
+      <!-- SQLite 3.8.11.1 amalgamation(支持 WinXP 的最后版本)静态编入 DLL:
+           不依赖外部 sqlite3.dll,避免输入法被多宿主进程加载时的 DLL 搜索路径/
+           32-64 位版本冲突问题。第三方源码关闭全部警告、强制按 C 编译,并关闭
+           permissive 模式检查。SQLITE_THREADSAFE=1(串行化),
+           SQLITE_OMIT_LOAD_EXTENSION(不需要扩展加载),SQLITE_DEFAULT_MEMSTATUS=0
+           (省内存/开销),SQLITE_OMIT_DEPRECATED / SQLITE_OMIT_SHARED_CACHE
+           精简体积并避免老版本共享缓存相关的复杂性。 -->
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <CompileAs>CompileAsC</CompileAs>
+      <ConformanceMode>false</ConformanceMode>
+      <PreprocessorDefinitions>SQLITE_THREADSAFE=1;SQLITE_OMIT_LOAD_EXTENSION;SQLITE_DEFAULT_MEMSTATUS=0;SQLITE_OMIT_DEPRECATED;SQLITE_OMIT_SHARED_CACHE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <ClCompile Include="src\CandidateWindow.cpp" />
     <ClCompile Include="src\DisplayAttribute.cpp" />
     <ClCompile Include="src\Globals.cpp" />
@@ -126,8 +154,11 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\CandidateWindow.h" />
+    <ClInclude Include="src\DictBuilder.h" />
+    <ClInclude Include="src\DictFormat.h" />
     <ClInclude Include="src\Dictionary.h" />
     <ClInclude Include="src\DisplayAttribute.h" />
+    <ClInclude Include="src\FuzzyCanon.h" />
     <ClInclude Include="src\Globals.h" />
     <ClInclude Include="src\Guids.h" />
     <ClInclude Include="src\LangBarButton.h" />
@@ -136,6 +167,7 @@
     <ClInclude Include="src\resource.h" />
     <ClInclude Include="src\Settings.h" />
     <ClInclude Include="src\TextService.h" />
+    <ClInclude Include="src\UtfUtil.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="JyutIME.rc" />
@@ -143,6 +175,8 @@
   <ItemGroup>
     <None Include="JyutIME.def" />
     <None Include="jyutping.dict.yaml" />
+    <None Include="jyutping.dict.bin" />
+    <None Include="..\third_party\sqlite\sqlite3.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

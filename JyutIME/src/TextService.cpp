@@ -424,8 +424,13 @@ static std::wstring ToFullWidth(const std::wstring& text)
  * 只在"没在打拼音"的时候用(打字中途的标点照旧放行,见 ProcessKey);
  * 英文模式不经过这里(直接放行),所以英文模式下打的还是英文标点。
  * 返回空字符串表示"这个键不转换,照原样交给应用程序"。
+ *
+ * 参数 apply 与 ProcessKey 的含义一致:
+ *   - false:OnTestKeyDown 的"探测"阶段,只回答能不能吃这个键,
+ *           绝不能修改任何状态(否则引号方向会被推进两次);
+ *   - true :OnKeyDown 的"正式处理"阶段,才真正翻转双引号方向并返回要上屏的标点。
  *============================================================================*/
-static std::wstring ChinesePunct(WPARAM vk)
+static std::wstring ChinesePunct(WPARAM vk, bool apply)
 {
     const bool shift = (GetKeyState(VK_SHIFT) < 0);
     static bool s_quoteOpen = true;           // 双引号 “ ” 交替
@@ -453,9 +458,16 @@ static std::wstring ChinesePunct(WPARAM vk)
         case VK_OEM_6:      return L"\xFF5D"; // ｝
         case VK_OEM_MINUS:  return L"\x2014\x2014"; // ——(破折号)
         case VK_OEM_PLUS:   return L"\xFF0B"; // ＋
-        case VK_OEM_7:                        // " -> 先“ 后”
-            s_quoteOpen = !s_quoteOpen;
-            return s_quoteOpen ? L"\x201D" : L"\x201C";
+        case VK_OEM_7:                        // " -> 先“ 后”（只在正式处理时翻转）
+            if (apply)
+            {
+                s_quoteOpen = !s_quoteOpen;
+                return s_quoteOpen ? L"\x201D" : L"\x201C";
+            }
+            // 探测阶段:返回非空即可（调用方只用它判断"吃不吃键"），
+            // 不能改 s_quoteOpen，否则 OnTestKeyDown + OnKeyDown 会翻两次，
+            // 实际提交的引号就永远是同一个方向。
+            return L"\x201C";
         }
         return std::wstring();
     }
@@ -485,11 +497,38 @@ bool CTextService::ProcessKey(WPARAM vk, bool apply)
 {
     const bool composing = !m_input.empty();
 
-    // ---- Ctrl/Alt + 其它键 = 应用程序快捷键:取消输入并放行 ----
+    // ---- Ctrl/Alt 组合键 = 应用程序快捷键:一律放行 ----
+    // 以前只在"正在输入"时才放行:没在打拼音时按 Ctrl+C / Ctrl+V,字母 c/v
+    // 会被当成粤拼吃进组合串,复制粘贴因此完全失效(英文+全角模式下还会
+    // 上屏一个全角字母)。现在不管在不在输入,带 Ctrl/Alt 的键都直接交给程序;
+    // 如果还有没上屏的拼音,先取消,免得组合串挡住程序的快捷键。
     const bool ctrlOrAlt = (GetKeyState(VK_CONTROL) < 0) || (GetKeyState(VK_MENU) < 0);
-    if (ctrlOrAlt && composing)
+    if (ctrlOrAlt)
     {
-        m_pendingOp = FlushRequest::Op::Cancel;
+        // 只按 Ctrl/Alt 本身不算快捷键:不打断正在打的拼音
+        // (以前按一下 Ctrl 就把组合串取消了,再按 C 又变成新的拼音输入)
+        const bool onlyModifier = (vk == VK_CONTROL || vk == VK_LCONTROL ||
+                                   vk == VK_RCONTROL || vk == VK_MENU ||
+                                   vk == VK_LMENU || vk == VK_RMENU);
+        if (composing && !onlyModifier)
+            m_pendingOp = FlushRequest::Op::Cancel;
+        return false;
+    }
+
+    // ---- CapsLock:按大写英文处理(和微软拼音的习惯一致) ----
+    // CapsLock 键本身放行,由系统切换状态;正在打的拼音先取消,免得大写
+    // 字母被粘到组合串后面。打开 CapsLock 后,字母不再进粤拼组合串,
+    // 直接放行给程序,由系统按锁定状态输出 A-Z。
+    if (vk == VK_CAPITAL)
+    {
+        if (composing)
+            m_pendingOp = FlushRequest::Op::Cancel;
+        return false;
+    }
+    if ((GetKeyState(VK_CAPITAL) & 1) != 0 && vk >= 'A' && vk <= 'Z')
+    {
+        if (composing)
+            m_pendingOp = FlushRequest::Op::Cancel;
         return false;
     }
 
@@ -519,7 +558,7 @@ bool CTextService::ProcessKey(WPARAM vk, bool apply)
     // 只在"没在打拼音"时转换;打拼音中途按标点照旧放行(不打断输入)。
     if (!composing)
     {
-        const std::wstring punct = ChinesePunct(vk);
+        const std::wstring punct = ChinesePunct(vk, apply);
         if (!punct.empty())
         {
             if (apply)

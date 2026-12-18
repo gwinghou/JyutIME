@@ -1,141 +1,51 @@
 /*==============================================================================
- * Dictionary.cpp —— 粤拼词典的加载与查词实现
+ * Dictionary.cpp —— 粤拼词典的映射与查词实现
  *
- * 词典数据内嵌在 DLL 的 RCDATA 资源里(见 JyutIME.rc),
- * 第一次查词时才解析(懒加载),之后全部驻留内存。
+ * 词典在构建期由 tools/dictpack 编译成扁平二进制 jyutping.dict.bin
+ * (格式见 DictFormat.h),与 JyutIME.dll 放在同一目录;
+ * 第一次查词时用 CreateFileMapping / MapViewOfFile 只读映射进来,之后直接
+ * 按偏移读记录和字符串 —— 不解析文本、不在堆上建表,多进程共享只读页。
+ *
+ * 映射与生命周期要点:
+ *   - LoadFromFile 先 Reset() 释放旧映像,再打开文件、CreateFileMapping、
+ *     MapViewOfFile,最后 LoadFromBinary 校验并接管指针;任何一步失败都会
+ *     清理已经申请的句柄/视图,不会留下半加载状态;
+ *   - .bin 以 FILE_SHARE_READ | FILE_SHARE_DELETE 打开,重新打包覆盖文件时
+ *     不会被正在使用旧词典的进程阻止;
+ *   - 单例的映射句柄留着直到进程结束或下次 Reset;LoadFromText(测试)则把
+ *     BuildDictBlob 生成的内存映像放在 memBlob_,复用同一套 LoadFromBinary
+ *     与偏移访问代码,所以测试覆盖的查词路径与产品一致;
+ *   - 只读映射的文本页由系统按访问需要从文件缓存载入,多进程共享同一份
+ *     物理页;查词过程只读 base_ 指向的视图,不修改也不额外做深拷贝(除了
+ *     返回给调用方的 DictEntry 是字符串拷贝)。
  *
  * 两个关键细节:
  *   1) 增补平面汉字(如 𠸏 𠰠)在 UTF-16 里是"代理对",占 2 个 wchar_t。
- *      统计字数/字频时必须按"码点"计算,否则这些生僻字会被误当成
- *      "两个字的词组",统计结果完全错乱。
- *   2) 常用度 = 词组区字频 + 人工常用字表加成。
- *      只用字频的话"區"(書面詞多,1320 次)会压过"佢"(口语字,125 次),
- *      所以再加一张粤语口语常用字表把常用字顶上去。
+ *      统计字数/字频时必须按"码点"计算(见 UtfUtil.h),否则这些生僻字会被
+ *      误当成"两个字的词组",统计结果完全错乱。
+ *   2) 常用度 = 词组区字频 + 人工常用字表加成,在打包时算好写进 .bin
+ *      (见 DictBuilder.cpp);只用字频的话"區"(書面詞多,1320 次)会压过
+ *      "佢"(口语字,125 次),所以再加一张粤语口语常用字表把常用字顶上去。
+ *
+ * 测试程序可调用 LoadFromText(内部用 BuildDictBlob 生成内存映像),
+ * 走与 .bin 完全相同的查询路径。
  *============================================================================*/
 
 #include <windows.h>
 
 #include <algorithm>
+#include <cstring>
 #include <mutex>
-#include <unordered_map>
 #include <unordered_set>
 
+#include "DictBuilder.h"
+#include "DictFormat.h"
 #include "Dictionary.h"
+#include "FuzzyCanon.h"
 #include "Globals.h"
 #include "Memory.h"
-#include "OpenCc.h"
 #include "Settings.h"
-#include "resource.h"
-
-/*==============================================================================
- * 常用字表:越靠前越常用(粤语口语高频字)
- *
- * 作用:表内第 r 个字得到 (表长 - r) * 200 的常用度加成。
- * 表内任意字的加成都远大于字频差距,保证 嘅/佢/唔/係 这类口语字排最前;
- * 表内字之间仍可由字频微调先后。
- *============================================================================*/
-static const wchar_t kCommonChars[] =
-    L"嘅唔係我你佢好咗呢個有冇喺到都啲乜嘢無就話要會咁得可以同埋"
-    L"嚟返畀知想做去仲先但為所如果樣點睇嗰俾嗌哋人時東西食"
-    L"講聽見大細上下多小事";
-
-/*==============================================================================
- * 小工具:按"码点"遍历宽字符串
- *
- * 返回 s[i] 处的字符码点(代理对合并成一个码点),并把 i 前进到下一个字符。
- *============================================================================*/
-static uint32_t NextCodePoint(const std::wstring& s, size_t& i)
-{
-    wchar_t c = s[i++];
-    if (c >= 0xD800 && c <= 0xDBFF && i < s.size())          // 高位代理?
-    {
-        wchar_t lo = s[i];
-        if (lo >= 0xDC00 && lo <= 0xDFFF)                    // 低位代理 -> 合并
-        {
-            ++i;
-            return 0x10000u + (((uint32_t)c - 0xD800) << 10) + ((uint32_t)lo - 0xDC00);
-        }
-    }
-    return (uint32_t)c;
-}
-
-// 统计字符串包含多少个"字符"(码点)
-static size_t CodePointCount(const std::wstring& s)
-{
-    size_t i = 0, n = 0;
-    while (i < s.size()) { NextCodePoint(s, i); ++n; }
-    return n;
-}
-
-/*==============================================================================
- * 繁体 -> 简体转换
- *
- * 转换用 OpenCC 词表(见 OpenCc.h;词表数据在 opencc\ 文件夹,编译时内嵌),
- * 最长匹配的结果与 OpenCC 引擎一致。
- * 只有少量粤语口语词 OpenCC 词表没有覆盖,用下面的小修正表逐词补上;
- * 典型的"一繁对多简"问题它都处理好了(著作/土著保留"著",慰藉/狼藉
- * 保留"藉",魏徵/变徵保留"徵",藉口->借口、特徵->特征 等)。
- *============================================================================*/
-
-// "著"字穿/着义的粤语口语词写"着"(OpenCC 对这些词保留"著"):
-static const wchar_t* kZhuoWords[] = {
-    L"著好", L"著衣", L"著紅鞋", L"著衫", L"著埋一條褲", L"著草", L"著草鞋",
-    L"著起龍袍唔似太子", L"著緊", L"著數", L"著褲", L"著鴛鴦襪",
-    L"著龍袍唔似太子", L"著褸",
-};
-
-// 人名、古乐音里的"徵"保留字形(OpenCC 会转成"征"):
-static const wchar_t* kKeepZheng[] = {
-    L"文徵明", L"陸徵祥", L"含宮咀徵", L"含商咀徵",
-};
-
-// "藉"字借义的词写"借"(OpenCC 单字默认保留"藉"):
-static const wchar_t* kJieWords[] = {
-    L"藉以", L"藉此", L"藉詞", L"藉詞推搪", L"藉資挹注", L"藉著", L"藉着",
-};
-
-// 判断词是否在修正表里
-static bool InWordList(const std::wstring& word, const wchar_t* const* list,
-                       size_t count)
-{
-    for (size_t i = 0; i < count; ++i)
-        if (word == list[i])
-            return true;
-    return false;
-}
-
-// 把一个繁体词转换成简体(就地修改)
-static void ToSimplified(std::wstring& word)
-{
-    if (word.empty())
-        return;
-
-    // ---- 第 1 步:OpenCC 词表转换(最长匹配) ----
-    std::wstring out = OpenCc::Instance().Convert(word);
-
-    // ---- 第 2 步:少量粤语口语词按词义修正 ----
-    if (InWordList(word, kZhuoWords, _countof(kZhuoWords)))
-    {
-        for (wchar_t& c : out)                  // 著衫 -> 着衫
-            if (c == L'著') c = L'着';
-    }
-    else if (InWordList(word, kKeepZheng, _countof(kKeepZheng)))
-    {
-        for (wchar_t& c : out)                  // 文徵明 -> 文徵明
-            if (c == L'征') c = L'徵';
-    }
-    if (InWordList(word, kJieWords, _countof(kJieWords)))
-    {
-        for (wchar_t& c : out)                  // 藉以 -> 借以
-            if (c == L'藉') c = L'借';
-    }
-
-    // ---- 第 3 步:极少数冷僻字词表里没有,逐字补上 ----
-    for (wchar_t& c : out)
-        if (c == L'搥') c = L'捶';             // 頭搥 -> 头捶
-
-    word.swap(out);
-}
+#include "UtfUtil.h"
 
 /*==============================================================================
  * 单例
@@ -148,354 +58,328 @@ Dictionary& Dictionary::Instance()
 
 /*==============================================================================
  * EnsureLoaded —— 确保词典已加载(线程安全)
+ *
+ * 产品路径:只读映射 DLL 同目录的 jyutping.dict.bin。映射本身不发实际读盘,
+ * 真正用到的页由系统在首次访问时从文件缓存带进来,多个进程共享。
  *============================================================================*/
 bool Dictionary::EnsureLoaded()
 {
     if (loaded_)                 // 快速路径:已加载
         return true;
 
-    static std::mutex s_mutex;   // 慢速路径加锁,防止两个线程同时解析
+    static std::mutex s_mutex;   // 慢速路径加锁,防止两个线程同时映射
     std::lock_guard<std::mutex> lock(s_mutex);
     if (loaded_)
         return true;
 
-    OpenCc::Instance().EnsureLoaded();   // 繁->简词表(内嵌资源)
-    loaded_ = LoadFromResource();
+    loaded_ = LoadBuiltinFile();
     return loaded_;
 }
 
 /*==============================================================================
- * LoadFromResource —— 从 DLL 内嵌的 RCDATA 资源读取词典
+ * LoadBuiltinFile —— 找 DLL(或当前 exe)同目录下的 jyutping.dict.bin 并映射
  *============================================================================*/
-bool Dictionary::LoadFromResource()
+bool Dictionary::LoadBuiltinFile()
 {
-    // 找到名为 IDR_DICT 的 RCDATA 资源
-    // (RT_RCDATA 本质是 MAKEINTRESOURCE(10),W 版本需要转成宽字符指针)
-    HRSRC hrsrc = FindResourceW(g_hInst, MAKEINTRESOURCEW(IDR_DICT), (LPCWSTR)RT_RCDATA);
-    if (hrsrc == nullptr)
+    HMODULE mod = (g_hInst != nullptr) ? g_hInst : GetModuleHandleW(nullptr);
+    wchar_t path[1024];
+    DWORD n = GetModuleFileNameW(mod, path, (DWORD)_countof(path));
+    if (n == 0 || n >= _countof(path))
         return false;
 
-    HGLOBAL hglob = LoadResource(g_hInst, hrsrc);
-    if (hglob == nullptr)
+    wchar_t* slash = wcsrchr(path, L'\\');
+    if (slash == nullptr)
         return false;
 
-    const char* data = (const char*)LockResource(hglob);
-    DWORD size = SizeofResource(g_hInst, hrsrc);
-    if (data == nullptr || size == 0)
+    static const wchar_t kName[] = L"jyutping.dict.bin";
+    const size_t dirLen = (size_t)(slash - path) + 1;   // 含结尾的 '\'
+    if (dirLen + _countof(kName) > _countof(path))
         return false;
+    wmemcpy(slash + 1, kName, _countof(kName));
 
-    return LoadFromText(data, (size_t)size);
+    return LoadFromFile(path);
 }
 
-// 模糊拼音归一化(实现在 Lookup 前面,加载时生成归一键也要用)
-static std::string Canon(const std::string& key, const FuzzyRules& f);
+/*==============================================================================
+ * Reset —— 解除旧的映射 / 内存映像
+ *============================================================================*/
+void Dictionary::Reset()
+{
+    if (view_ != nullptr)
+    {
+        UnmapViewOfFile(view_);
+        view_ = nullptr;
+    }
+    if (mapping_ != nullptr)
+    {
+        CloseHandle(mapping_);
+        mapping_ = nullptr;
+    }
+    if (file_ != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(file_);
+        file_ = INVALID_HANDLE_VALUE;
+    }
+    memBlob_.clear();
+    hdr_ = nullptr;
+    base_ = nullptr;
+    size_ = 0;
+    loaded_ = false;
+}
 
 /*==============================================================================
- * LoadFromText —— 解析 UTF-8 格式的词典文本
+ * LoadFromBinary —— 校验一块二进制词典映像,通过后接管
  *
- * 词典格式(Rime):每行 "词条 <TAB> 粤拼 <TAB> 百分数"
- *   - 第三列百分数没有意义,直接忽略;
- *   - 粤拼音节之间是空格,匹配前把空格去掉;
- *   - '#' 开头的注释、YAML 头等没有制表符的行会被自然跳过。
+ * 输入 data/size 可以是 MapViewOfFile 得到的只读视图,也可以是 LoadFromText
+ * 编译出的内存 blob;本函数不拷贝数据,只把 hdr_/base_/size_ 指向它。
+ * 校验项(任何一项不过就返回 false,不改动已加载状态——调用方此前已 Reset):
+ *   1) 头长度足够,魔数 JYUTDB01 和版本号 kVersion 匹配;
+ *   2) Header.totalSize 必须等于实际文件/nb 字节数(防止截断或尾随垃圾);
+ *   3) numEntries 非 0,Record 数组和 byCanon 数组必须完整落在 size 内;
+ *   4) SingleGroup 数组必须完整落在 size 内(允许 0 组,测试数据可能没有单字);
+ *   5) offSingleIdx 必须 4 字节对齐且在 offArena 之前;
+ *   6) arena 必须完整落在 size 内,且起始偏移 2 字节对齐(UTF-16 字符串要求)。
+ * 注意:这里只校验段级范围,不逐条校验 Record 内每个字符串偏移是否在 arena
+ * 范围内、是否以 NUL 结尾;词典文件来自本机打包工具的可信输出,损坏文件
+ * 的防御性逐条检查尚未实现。
+ *============================================================================*/
+bool Dictionary::LoadFromBinary(const uint8_t* data, size_t size)
+{
+    if (data == nullptr || size < sizeof(jyutdict::Header))
+        return false;
+
+    const jyutdict::Header* h = reinterpret_cast<const jyutdict::Header*>(data);
+    if (std::memcmp(h->magic, jyutdict::kMagic, 8) != 0)
+        return false;                      // 不是本程序的词库文件
+    if (h->version != jyutdict::kVersion)
+        return false;                      // 格式版本不匹配(需用新 dictpack 重打包)
+    if ((size_t)h->totalSize != size)
+        return false;                      // 文件被截断或尾部有多余数据
+
+    const uint64_t N = h->numEntries;
+    if (N == 0)
+        return false;                      // 空词典没有意义,按加载失败处理
+
+    // fits:判断 [off, off+len) 是否完整落在 [0,size] 内,用减法避免 off+len 溢出
+    auto fits = [size](uint64_t off, uint64_t len)
+    {
+        return off <= size && len <= size - off;
+    };
+    if (!fits(h->offRecords, N * sizeof(jyutdict::Record)))
+        return false;
+    if (!fits(h->offByCanon, N * sizeof(uint32_t)))
+        return false;
+    if (!fits(h->offSingleGroups,
+              (uint64_t)h->numSingleGroups * sizeof(jyutdict::SingleGroup)))
+        return false;
+    if (h->offSingleIdx > h->offArena || (h->offSingleIdx & 3) != 0)
+        return false;                      // singleIdx 必须在 arena 前且 4 字节对齐
+    if (!fits(h->offArena, h->arenaSize))
+        return false;
+    if ((h->offArena & 1) != 0)
+        return false;                      // UTF-16 字符串需要两字节对齐
+
+    hdr_ = h;
+    base_ = data;
+    size_ = size;
+    return true;
+}
+
+/*==============================================================================
+ * LoadFromFile —— 只读映射 .bin 文件
+ *
+ * 步骤与失败清理:
+ *   1) Reset() 解除旧映射(重复加载安全);
+ *   2) CreateFileW 只读打开,共享模式给 READ|DELETE,允许覆盖/删除正在使用的
+ *      .bin;
+ *   3) GetFileSizeEx 检查 0 < 大小 <= 2GB-1(32 位偏移及 MapView 范围限制);
+ *   4) CreateFileMappingW(PAGE_READONLY) 建映射对象;
+ *   5) MapViewOfFile(FILE_MAP_READ) 映射整个文件;
+ *   6) LoadFromBinary 校验格式;失败则逆序 Unmap/Close 句柄,成功才把
+ *      file_/mapping_/view_ 保存为成员并置 loaded_=true。
+ * 映射句柄保留到进程结束(或下次 Reset);映射本身不发实际读盘,真正用到的
+ * 页由系统在首次访问时从文件缓存带进来,多个进程共享同一份只读物理页。
+ *============================================================================*/
+bool Dictionary::LoadFromFile(const wchar_t* path)
+{
+    Reset();
+    if (path == nullptr || *path == L'\0')
+        return false;
+
+    HANDLE hFile = CreateFileW(path, GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE)
+        return false;
+
+    LARGE_INTEGER fsize{};
+    if (!GetFileSizeEx(hFile, &fsize) || fsize.QuadPart <= 0 ||
+        fsize.QuadPart > 0x7FFFFFFF)
+    {
+        CloseHandle(hFile);
+        return false;
+    }
+
+    HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (hMap == nullptr)
+    {
+        CloseHandle(hFile);
+        return false;
+    }
+
+    void* view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+    if (view == nullptr)
+    {
+        CloseHandle(hMap);
+        CloseHandle(hFile);
+        return false;
+    }
+
+    if (!LoadFromBinary((const uint8_t*)view, (size_t)fsize.QuadPart))
+    {
+        UnmapViewOfFile(view);
+        CloseHandle(hMap);
+        CloseHandle(hFile);
+        return false;
+    }
+
+    file_ = hFile;
+    mapping_ = hMap;
+    view_ = view;
+    loaded_ = true;
+    return true;
+}
+
+/*==============================================================================
+ * LoadFromText —— 解析 UTF-8 格式的词典文本(测试 / 工具用)
+ *
+ * 内部把文本编译成和 .bin 相同的二进制映像(内存里),再走 LoadFromBinary,
+ * 所以测试覆盖的查询路径与产品完全一致。
  *============================================================================*/
 bool Dictionary::LoadFromText(const char* utf8Text, size_t bytes)
 {
     if (utf8Text == nullptr || bytes == 0)
         return false;
 
-    OpenCc::Instance().EnsureLoaded();   // 测试程序可先用 LoadFromText 灌好词表
-
-    // ---- 1) 整段 UTF-8 -> UTF-16(词条要用宽字符) ----
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8Text, (int)bytes, nullptr, 0);
-    if (wlen <= 0)
+    std::vector<uint8_t> blob;
+    if (!BuildDictBlob(utf8Text, bytes, blob))
         return false;
-    std::wstring text;
-    text.resize((size_t)wlen);
-    MultiByteToWideChar(CP_UTF8, 0, utf8Text, (int)bytes, &text[0], wlen);
 
-    // ---- 2) 逐行解析出"词条 + 粤拼键" ----
-    entries_.clear();
-    entries_.reserve(200000);
-
-    size_t pos = 0;
-    int order = 0;
-    while (pos < text.size())
+    Reset();
+    memBlob_.swap(blob);
+    if (!LoadFromBinary(memBlob_.data(), memBlob_.size()))
     {
-        // 找行尾(兼容 \r\n 与 \n)
-        size_t eol = text.find(L'\n', pos);
-        if (eol == std::wstring::npos)
-            eol = text.size();
-        size_t lineEnd = eol;
-        if (lineEnd > pos && text[lineEnd - 1] == L'\r')
-            --lineEnd;
-
-        // 只处理含制表符的数据行
-        size_t tab1 = text.find(L'\t', pos);
-        if (tab1 != std::wstring::npos && tab1 < lineEnd)
-        {
-            // 拼音列:第一个制表符之后,到第二个制表符(或行尾)为止
-            size_t tab2 = text.find(L'\t', tab1 + 1);
-            size_t pyEnd = (tab2 != std::wstring::npos && tab2 < lineEnd) ? tab2 : lineEnd;
-
-            std::wstring word = text.substr(pos, tab1 - pos);
-
-            // 拼音列同时做两件事:
-            //   1) 原样(带声调数字、音节间空格)留作"完整拼音"显示,如 "nei5 hou2"
-            //   2) 去掉声调数字和分隔符,做成纯小写字母的匹配键,如 "neihou"
-            std::wstring pinyin;
-            pinyin.reserve(pyEnd - tab1);
-            std::string key;
-            key.reserve(pyEnd - tab1);
-            bool valid = true;
-            for (size_t i = tab1 + 1; i < pyEnd; ++i)
-            {
-                wchar_t c = text[i];
-                if (c >= L'A' && c <= L'Z')
-                    c = c - L'A' + L'a';
-                if (c == L' ' || c == L'\'')
-                {
-                    // 音节分隔符:匹配键不要,显示时留一个空格隔开音节
-                    pinyin.push_back(L' ');
-                }
-                else if (c >= L'0' && c <= L'9')
-                {
-                    pinyin.push_back(c);            // 声调数字只用于显示,不参与匹配
-                }
-                else if (c >= L'a' && c <= L'z')
-                {
-                    key.push_back((char)c);
-                    pinyin.push_back(c);
-                }
-                else
-                {
-                    valid = false;                  // 非法字符,整行丢弃
-                    break;
-                }
-            }
-
-            if (valid && !word.empty() && !key.empty())
-            {
-                // 两个字形:繁体存 word,简体存 wordSimp(OpenCC 转换)
-                std::wstring simp = word;
-                ToSimplified(simp);
-
-                DictEntry e;
-                e.word     = std::move(word);
-                e.wordSimp = std::move(simp);
-                e.pinyin   = std::move(pinyin);
-                e.key      = std::move(key);
-                e.ckey     = Canon(e.key, FuzzyRules::AllOn());  // 模糊归一键(全规则)
-                e.score    = 0;
-                e.order    = order++;
-                entries_.push_back(std::move(e));
-            }
-        }
-
-        pos = eol + 1;
+        memBlob_.clear();
+        return false;
     }
-
-    Build();
-    return !entries_.empty();
+    loaded_ = true;
+    return true;
 }
 
 /*==============================================================================
- * Build —— 计算常用度、去重、排序
+ * 映射区访问辅助
  *============================================================================*/
-void Dictionary::Build()
+const jyutdict::Record& Dictionary::Rec(uint32_t idx) const
 {
-    // ---- 1) 统计"词组区"(两个字及以上)每个字出现的次数 ----
-    std::unordered_map<uint32_t, int> value;
-    value.reserve(30000);
-
-    for (const DictEntry& e : entries_)
-    {
-        if (CodePointCount(e.word) >= 2)           // 单字条目不参与统计
-        {
-            size_t i = 0;
-            while (i < e.word.size())
-                ++value[NextCodePoint(e.word, i)];
-        }
-    }
-
-    // ---- 2) 加上人工常用字表的加成 ----
-    const int kListLen = (int)(sizeof(kCommonChars) / sizeof(wchar_t) - 1);
-    for (int r = 0; r < kListLen; ++r)
-        value[(uint32_t)kCommonChars[r]] += (kListLen - r) * 200;
-
-    // ---- 3) 每条词条的常用度 = 各字常用度的平均值 ----
-    for (DictEntry& e : entries_)
-    {
-        size_t i = 0;
-        int sum = 0, n = 0;
-        while (i < e.word.size())
-        {
-            uint32_t cp = NextCodePoint(e.word, i);
-            auto it = value.find(cp);
-            if (it != value.end())
-                sum += it->second;
-            ++n;
-        }
-        e.score = (n > 0) ? (sum / n) : 0;
-    }
-
-    // ---- 4) 一次排序完成"去重 + 排列":
-    //        key 升序;同 key 内常用度降序;同分按词条、按文件顺序稳定。
-    //        相同(词条+拼音)的重复条目得分相同、排序后必然相邻,直接去重。----
-    std::sort(entries_.begin(), entries_.end(),
-        [](const DictEntry& a, const DictEntry& b)
-        {
-            if (a.key != b.key)     return a.key < b.key;
-            if (a.score != b.score) return a.score > b.score;
-            if (a.word != b.word)   return a.word < b.word;
-            return a.order < b.order;
-        });
-    entries_.erase(
-        std::unique(entries_.begin(), entries_.end(),
-            [](const DictEntry& a, const DictEntry& b)
-            {
-                return a.key == b.key && a.word == b.word;
-            }),
-        entries_.end());
-
-    // ---- 4b) 单字读音索引:给"用户造词显示拼音"用(见 UserWordPinyin) ----
-    //   汉字(码位) -> 这个字的所有单字词条;同一个字可能有几个读音(多行)
-    singles_.clear();
-    for (const DictEntry& e : entries_)
-    {
-        if (CodePointCount(e.word) != 1)
-            continue;                              // 只要单字
-        size_t i = 0;
-        uint32_t cp = NextCodePoint(e.word, i);
-        singles_[cp].push_back(&e);
-    }
-    for (auto& kv : singles_)
-    {
-        std::stable_sort(kv.second.begin(), kv.second.end(),
-            [](const DictEntry* a, const DictEntry* b)
-            { return a->score > b->score; });      // 常用读音排前面
-    }
-
-    // ---- 5) 建"模糊归一键"索引:按 ckey 升序的指针表,模糊匹配时圈范围用 ----
-    byCanon_.resize(entries_.size());
-    for (size_t i = 0; i < entries_.size(); ++i)
-        byCanon_[i] = &entries_[i];
-    std::sort(byCanon_.begin(), byCanon_.end(),
-        [](const DictEntry* a, const DictEntry* b)
-        {
-            if (a->ckey != b->ckey) return a->ckey < b->ckey;
-            return a->order < b->order;
-        });
+    return reinterpret_cast<const jyutdict::Record*>(base_ + hdr_->offRecords)[idx];
 }
 
-/*==============================================================================
- * IsSyllabicNg —— 判断 key[i..] 的 "ng" 是不是"单独成音节的鼻音韵母"(如"五"ng)
- *
- * 判据:前面是音节边界(开头或辅音)、后面也是(结尾或辅音)。
- *   - ng 在韵尾时(hoeng/saang)前面是元音 -> 不是,不能合并;
- *   - ng 是声母时(我 ngo / 雅 ngaa)后面是元音 -> 不是,不能合并。
- *============================================================================*/
-static bool IsSyllabicNg(const std::string& key, size_t i)
+const wchar_t* Dictionary::WStr(uint32_t off) const
 {
-    auto isVowel = [](char c) {
-        return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u';
-    };
-    const bool prevOk = (i == 0) || !isVowel(key[i - 1]);
-    const bool nextOk = (i + 2 >= key.size()) || !isVowel(key[i + 2]);
-    return prevOk && nextOk;
+    return reinterpret_cast<const wchar_t*>(base_ + hdr_->offArena + off);
 }
 
-/*==============================================================================
- * 模糊拼音归一化
- *
- * 把粤拼键里的模糊对合并成代表形;"输入"和"词库"两边用同一个规则归一后
- * 再比较,模糊对就自然不分了(每对都是独立开关,见 FuzzyRules):
- *   声母:kw -> k        (开 k/kw 时:打 kan 也能出"群 kwan"的词)
- *   声母:gw -> g        (开 g/gw 时:打 gong 也能出"廣 gwong"的词)
- *   韵腹:aa -> a(aa 系列全部合并:a/aa、ai/aai、au/aau、ak/aak……)
- *   声母:l -> n         (打 lei 也能出"你 nei"的词)
- *   韵腹:eo -> oe(oe/eo 系列互通,一对归一就覆盖 6 种组合:
- *         打 "heo" 也能出"靴(hoe)"、"loei" 也能出"雷(leoi)"、
- *         "zoen" 也能出"津(zeon)"、"loet" 也能出"律(leot)"、
- *         "heong" 也能出"香(hoeng)"、"jeok" 也能出"約(joek)")
- *   鼻音:ng -> m(只限单独成音节的鼻音韵母:
- *         打 "ng" 也能出"唔(m)"、打 "m" 也能出"五(ng)"、
- *         打 "nggoi" 也能出"唔該(mgoi)";韵尾和声母不受影响)
- *============================================================================*/
-static std::string Canon(const std::string& key, const FuzzyRules& f)
+const char* Dictionary::AStr(uint32_t off) const
 {
-    std::string r;
-    r.reserve(key.size());
-    for (size_t i = 0; i < key.size(); )
+    return reinterpret_cast<const char*>(base_ + hdr_->offArena + off);
+}
+
+const uint32_t* Dictionary::CanonBegin() const
+{
+    return reinterpret_cast<const uint32_t*>(base_ + hdr_->offByCanon);
+}
+
+const uint32_t* Dictionary::CanonEnd() const
+{
+    return CanonBegin() + hdr_->numEntries;
+}
+
+DictEntry Dictionary::MakeEntry(uint32_t idx, size_t inLen) const
+{
+    const jyutdict::Record& r = Rec(idx);
+    DictEntry e;
+    e.word.assign(WStr(r.wordOff));
+    e.wordSimp.assign(WStr(r.simpOff));
+    e.pinyin.assign(WStr(r.pinyinOff));
+    e.key.assign(AStr(r.keyOff));
+    e.ckey.assign(AStr(r.ckeyOff));
+    e.score = r.score;
+    e.order = 0;
+    e.inLen = inLen;
+    return e;
+}
+
+const uint32_t* Dictionary::FindSingles(uint32_t codepoint, uint32_t& count) const
+{
+    count = 0;
+    const jyutdict::SingleGroup* g =
+        reinterpret_cast<const jyutdict::SingleGroup*>(base_ + hdr_->offSingleGroups);
+    size_t lo = 0, hi = hdr_->numSingleGroups;
+    while (lo < hi)
     {
-        if (i + 1 < key.size() && key[i + 1] == 'w' &&
-            ((f.kw && key[i] == 'k') || (f.gw && key[i] == 'g')))
-        {
-            r.push_back(key[i]);              // kw -> k(k/kw);gw -> g(g/gw)
-            i += 2;
-        }
-        else if (f.oe && key[i] == 'e' && i + 1 < key.size() && key[i + 1] == 'o')
-        {
-            // eo -> oe:oe/oei/oen/oet/oeng/oek 与 eo/eoi/eon/eot/eong/eok
-            // 全部归一(输入和词库同规则,所以双向都能匹配上)
-            r.push_back('o');
-            r.push_back('e');
-            i += 2;
-        }
-        else if (f.aa && key[i] == 'a' && i + 1 < key.size() && key[i + 1] == 'a')
-        {
-            r.push_back('a');                 // aa -> a
-            i += 2;
-        }
-        else if (f.nl && key[i] == 'l')
-        {
-            // l 并入 n。方向只能是 l -> n:粤拼的韵尾只有 m/n/ng/p/t/k,
-            // 若把 n 并进 l 会误伤韵尾(如 daan);而 l 只出现在声母位,安全。
-            r.push_back('n');
-            ++i;
-        }
-        else if (f.nas && key[i] == 'n' && i + 1 < key.size() && key[i + 1] == 'g'
-                 && IsSyllabicNg(key, i))
-        {
-            // 单独韵母 ng 并入 m("五" ng -> m;"唔" m 原样即为同形)
-            r.push_back('m');
-            i += 2;
-        }
+        const size_t mid = (lo + hi) / 2;
+        if (g[mid].codepoint < codepoint)
+            lo = mid + 1;
         else
-        {
-            r.push_back(key[i]);
-            ++i;
-        }
+            hi = mid;
     }
-    return r;
+    if (lo >= hdr_->numSingleGroups || g[lo].codepoint != codepoint)
+        return nullptr;
+    count = g[lo].count;
+    return reinterpret_cast<const uint32_t*>(base_ + hdr_->offSingleIdx) + g[lo].first;
+}
+
+size_t Dictionary::size() const
+{
+    return (hdr_ != nullptr) ? (size_t)hdr_->numEntries : 0;
 }
 
 /*==============================================================================
- * FindWord —— 找"拼音键恰好等于 letters"的最佳词条(找不到返回 nullptr)
+ * FindWord —— 找"拼音键恰好等于 letters"的最佳词条(找不到返回 kNoEntry)
  * 匹配用和 Lookup 相同的模糊归一规则:开了哪几项模糊,就按哪几项归一比较。
  *============================================================================*/
-const DictEntry* Dictionary::FindWord(const std::string& letters,
-                                      const FuzzyRules& f) const
+uint32_t Dictionary::FindWord(const std::string& letters,
+                              const FuzzyRules& f) const
 {
     // 全规则归一键圈范围(全规则合并得最多,真匹配一定落在范围内)
     const std::string poolKey = Canon(letters, FuzzyRules::AllOn());
     const std::string wantKey = Canon(letters, f);
     const bool fuzzy = f.any();
+    const char* poolC = poolKey.c_str();
 
-    auto itLow = std::lower_bound(byCanon_.begin(), byCanon_.end(), poolKey,
-        [](const DictEntry* e, const std::string& k) { return e->ckey < k; });
+    auto itLow = std::lower_bound(CanonBegin(), CanonEnd(), poolKey,
+        [this](uint32_t idx, const std::string& k)
+        { return std::strcmp(AStr(Rec(idx).ckeyOff), k.c_str()) < 0; });
 
     // 归一键相等的区间里找"当前规则下也相等"且最常用的
-    const DictEntry* best = nullptr;
-    for (auto it = itLow; it != byCanon_.end(); ++it)
+    uint32_t best = kNoEntry;
+    for (const uint32_t* it = itLow; it != CanonEnd(); ++it)
     {
-        const DictEntry* e = *it;
-        if (e->ckey != poolKey)
+        const uint32_t idx = *it;
+        const jyutdict::Record& r = Rec(idx);
+        if (std::strcmp(AStr(r.ckeyOff), poolC) != 0)
             break;
 
-        const std::string tmp = fuzzy ? Canon(e->key, f) : std::string();
-        const std::string& active = fuzzy ? tmp : e->key;
-        if (active == wantKey && (best == nullptr || e->score > best->score))
-            best = e;
+        std::string tmp;
+        const char* active = AStr(r.keyOff);
+        if (fuzzy)
+        {
+            tmp = Canon(std::string(active), f);
+            active = tmp.c_str();
+        }
+        if (wantKey.compare(active) == 0 &&
+            (best == kNoEntry || r.score > Rec(best).score))
+            best = idx;
     }
     return best;
 }
@@ -504,33 +388,43 @@ const DictEntry* Dictionary::FindWord(const std::string& letters,
  * FindPrefixWord —— 找"拼音键以 letters 开头"的最常用词条
  * 给"句子最后一个词还没打完"时猜词收尾用(打到 sikfa 就能猜出食飯)。
  *============================================================================*/
-const DictEntry* Dictionary::FindPrefixWord(const std::string& letters,
-                                            const FuzzyRules& f) const
+uint32_t Dictionary::FindPrefixWord(const std::string& letters,
+                                    const FuzzyRules& f) const
 {
     const std::string poolKey = Canon(letters, FuzzyRules::AllOn());
     const std::string wantKey = Canon(letters, f);
     const bool fuzzy = f.any();
     if (poolKey.empty())
-        return nullptr;
+        return kNoEntry;
+    const char* poolC = poolKey.c_str();
+    const size_t poolLen = poolKey.size();
 
-    auto itLow = std::lower_bound(byCanon_.begin(), byCanon_.end(), poolKey,
-        [](const DictEntry* e, const std::string& k) { return e->ckey < k; });
+    auto itLow = std::lower_bound(CanonBegin(), CanonEnd(), poolKey,
+        [this](uint32_t idx, const std::string& k)
+        { return std::strcmp(AStr(Rec(idx).ckeyOff), k.c_str()) < 0; });
 
-    const DictEntry* best = nullptr;
+    uint32_t best = kNoEntry;
     size_t scanned = 0;
-    for (auto it = itLow; it != byCanon_.end() && scanned < 1000; ++it, ++scanned)
+    for (const uint32_t* it = itLow; it != CanonEnd() && scanned < 1000; ++it, ++scanned)
     {
-        const DictEntry* e = *it;
-        if (e->ckey.size() < poolKey.size() ||
-            e->ckey.compare(0, poolKey.size(), poolKey) != 0)
+        const uint32_t idx = *it;
+        const jyutdict::Record& r = Rec(idx);
+        const char* ckey = AStr(r.ckeyOff);
+        if (std::strncmp(ckey, poolC, poolLen) != 0 || std::strlen(ckey) < poolLen)
             break;                             // 前缀范围结束
 
-        const std::string tmp = fuzzy ? Canon(e->key, f) : std::string();
-        const std::string& active = fuzzy ? tmp : e->key;
-        if (active.size() >= wantKey.size() &&
-            active.compare(0, wantKey.size(), wantKey) == 0 &&
-            (best == nullptr || e->score > best->score))
-            best = e;
+        std::string tmp;
+        const char* active = AStr(r.keyOff);
+        if (fuzzy)
+        {
+            tmp = Canon(std::string(active), f);
+            active = tmp.c_str();
+        }
+        const size_t alen = std::strlen(active);
+        if (alen >= wantKey.size() &&
+            std::memcmp(active, wantKey.data(), wantKey.size()) == 0 &&
+            (best == kNoEntry || r.score > Rec(best).score))
+            best = idx;
     }
     return best;
 }
@@ -552,7 +446,7 @@ std::wstring Dictionary::UserWordPinyin(const std::wstring& word,
                                         const std::string& key,
                                         const FuzzyRules& f) const
 {
-    if (word.empty() || key.empty())
+    if (word.empty() || key.empty() || hdr_ == nullptr)
         return std::wstring();
 
     // 词按码点拆成一个个字
@@ -562,13 +456,14 @@ std::wstring Dictionary::UserWordPinyin(const std::wstring& word,
     const size_t n = chars.size();
 
     // 每个字都得有单字读音,否则拼不出来
-    std::vector<std::vector<const DictEntry*>> readings(n);
+    std::vector<std::vector<uint32_t>> readings(n);
     for (size_t i = 0; i < n; ++i)
     {
-        auto it = singles_.find(chars[i]);
-        if (it == singles_.end() || it->second.empty())
+        uint32_t cnt = 0;
+        const uint32_t* list = FindSingles(chars[i], cnt);
+        if (list == nullptr || cnt == 0)
             return std::wstring();
-        readings[i] = it->second;
+        readings[i].assign(list, list + cnt);
     }
 
     const long long kBad = -1;
@@ -587,16 +482,17 @@ std::wstring Dictionary::UserWordPinyin(const std::wstring& word,
                 continue;
             for (size_t r = 0; r < readings[i].size(); ++r)
             {
-                const DictEntry* e = readings[i][r];
+                const jyutdict::Record& re = Rec(readings[i][r]);
+                const char* ekey = AStr(re.keyOff);
                 // 这个读音可能对上从 j 开始的多长一段?
                 // 模糊音会让长度不一样(kw->k、aa->a),所以逐一比归一键
                 for (size_t len = 1; len <= 6 && j + len <= m; ++len)
                 {
                     const std::string seg = key.substr(j, len);
-                    const bool exact = (seg == e->key);
-                    if (!exact && Canon(seg, f) != Canon(e->key, f))
+                    const bool exact = (seg.compare(ekey) == 0);
+                    if (!exact && Canon(seg, f) != Canon(std::string(ekey), f))
                         continue;
-                    const long long score = dp[i][j] + e->score
+                    const long long score = dp[i][j] + re.score
                                           + (exact ? 10000000 : 0);
                     if (score > dp[i + 1][j + len])
                     {
@@ -620,7 +516,7 @@ std::wstring Dictionary::UserWordPinyin(const std::wstring& word,
         const int len = pickLen[i][j];
         if (r < 0 || len <= 0)
             return std::wstring();
-        parts[i - 1] = readings[i - 1][(size_t)r]->pinyin;
+        parts[i - 1] = WStr(Rec(readings[i - 1][(size_t)r]).pinyinOff);
         j -= (size_t)len;
         --i;
     }
@@ -648,14 +544,14 @@ bool Dictionary::BuildSentence(const std::string& norm, const FuzzyRules& f,
                                std::wstring& trad, std::wstring& simp,
                                size_t* typedChars, std::wstring* pinyin) const
 {
-    std::vector<const DictEntry*> pieces;
+    std::vector<uint32_t> pieces;
     size_t pos = 0;
     size_t chars = 0;                          // 输入一共覆盖了几个字(一个汉字 = 一个音节)
 
     while (pos < norm.size())
     {
         // 从长到短找"词典里恰好有的词",长词优先
-        const DictEntry* hit = nullptr;
+        uint32_t hit = kNoEntry;
         size_t hitLen = 0;
         size_t maxLen = norm.size() - pos;
         if (maxLen > 24)
@@ -664,18 +560,18 @@ bool Dictionary::BuildSentence(const std::string& norm, const FuzzyRules& f,
         for (size_t len = maxLen; len >= 1; --len)
         {
             hit = FindWord(norm.substr(pos, len), f);
-            if (hit != nullptr)
+            if (hit != kNoEntry)
             {
                 hitLen = len;
                 break;
             }
         }
 
-        if (hit == nullptr)
+        if (hit == kNoEntry)
         {
             // 切不出整词了:只在收尾时允许"前缀猜词"(最后那个词还没打完)
             hit = FindPrefixWord(norm.substr(pos), f);
-            if (hit == nullptr)
+            if (hit == kNoEntry)
                 return false;                  // 实在切不开,拼不出句子
             pieces.push_back(hit);
             chars += 1;                        // 没打完的那段按一个字算
@@ -683,7 +579,7 @@ bool Dictionary::BuildSentence(const std::string& norm, const FuzzyRules& f,
         }
 
         pieces.push_back(hit);
-        chars += hit->word.size();             // 整词按它的字数算
+        chars += CodePointCount(WStr(Rec(hit).wordOff));  // 整词按码点算字数(扩展 B 区字如 "𠮶" 算 1 个字)
         pos += hitLen;
     }
 
@@ -696,15 +592,17 @@ bool Dictionary::BuildSentence(const std::string& norm, const FuzzyRules& f,
     // 各段最佳词按顺序拼起来,繁/简两套都拼好,显示时再挑
     trad.clear();
     simp.clear();
-    for (const DictEntry* e : pieces)
+    for (uint32_t idx : pieces)
     {
-        trad += e->word;
-        simp += e->wordSimp;
+        const jyutdict::Record& r = Rec(idx);
+        trad += WStr(r.wordOff);
+        simp += WStr(r.simpOff);
         if (pinyin != nullptr)
         {
-            if (!pinyin->empty() && !e->pinyin.empty())
-                pinyin->push_back(L' ');     // 词与词之间用空格分开,便于看读音
-            pinyin->append(e->pinyin);
+            const wchar_t* py = WStr(r.pinyinOff);
+            if (!pinyin->empty() && *py != L'\0')
+                pinyin->push_back(L' ');       // 词与词之间用空格分开,便于看读音
+            pinyin->append(py);
         }
     }
     return true;
@@ -731,7 +629,7 @@ void Dictionary::Lookup(const wchar_t* input,
                         const FuzzyRules* rules) const
 {
     out.clear();
-    if (input == nullptr || entries_.empty())
+    if (input == nullptr || hdr_ == nullptr || hdr_->numEntries == 0)
         return;
 
     // ---- 1) 归一化:字母转小写、丢掉 ' 分隔符 ----
@@ -771,57 +669,67 @@ void Dictionary::Lookup(const wchar_t* input,
 
     const std::string poolKey = Canon(norm, FuzzyRules::AllOn());  // 全规则:圈范围用
     const std::string wantKey = fuzzy ? Canon(norm, fz) : norm;
+    const char* poolC = poolKey.c_str();
+    const size_t poolLen = poolKey.size();
 
     // ---- 3) 二分查找归一键范围,逐条收集(带扫描上限) ----
-    auto itLow = std::lower_bound(byCanon_.begin(), byCanon_.end(), poolKey,
-        [](const DictEntry* e, const std::string& k) { return e->ckey < k; });
+    auto itLow = std::lower_bound(CanonBegin(), CanonEnd(), poolKey,
+        [this](uint32_t idx, const std::string& k)
+        { return std::strcmp(AStr(Rec(idx).ckeyOff), k.c_str()) < 0; });
 
     // 扫描上限,防止输入单个字母时把几万个前缀词条都收进来
     const size_t kScanCap = 1000;
-    struct Hit { const DictEntry* e; size_t plen; };
+    struct Hit { uint32_t idx; size_t plen; };
     std::vector<Hit> exact, prefix;
     size_t scanned = 0;
 
-    for (auto it = itLow; it != byCanon_.end() && scanned < kScanCap; ++it, ++scanned)
+    for (const uint32_t* it = itLow; it != CanonEnd() && scanned < kScanCap; ++it, ++scanned)
     {
-        const DictEntry* e = *it;
+        const uint32_t idx = *it;
+        const jyutdict::Record& r = Rec(idx);
+        const char* ckey = AStr(r.ckeyOff);
 
         // 归一键是否以 poolKey 开头?
-        if (e->ckey.size() < poolKey.size() ||
-            e->ckey.compare(0, poolKey.size(), poolKey) != 0)
+        if (std::strncmp(ckey, poolC, poolLen) != 0 || std::strlen(ckey) < poolLen)
             break;                                  // 范围结束
 
         // 用当前设置的归一键复核(没开模糊就是原始键)
-        const std::string tmp = fuzzy ? Canon(e->key, fz) : std::string();
-        const std::string& active = fuzzy ? tmp : e->key;
+        std::string tmp;
+        const char* active = AStr(r.keyOff);
+        if (fuzzy)
+        {
+            tmp = Canon(std::string(active), fz);
+            active = tmp.c_str();
+        }
+        const size_t alen = std::strlen(active);
 
-        if (active == wantKey)
-            exact.push_back({ e, active.size() });  // 完全匹配
-        else if (active.size() > wantKey.size() &&
-                 active.compare(0, wantKey.size(), wantKey) == 0)
-            prefix.push_back({ e, active.size() }); // 前缀匹配
+        if (alen == wantKey.size() &&
+            std::memcmp(active, wantKey.data(), alen) == 0)
+            exact.push_back({ idx, alen });         // 完全匹配
+        else if (alen > wantKey.size() &&
+                 std::memcmp(active, wantKey.data(), wantKey.size()) == 0)
+            prefix.push_back({ idx, alen });        // 前缀匹配
     }
 
     // ---- 4) 排序:完全匹配按常用度;前缀匹配短的在前、同长按常用度 ----
     std::stable_sort(exact.begin(), exact.end(),
-        [](const Hit& a, const Hit& b) { return a.e->score > b.e->score; });
+        [this](const Hit& a, const Hit& b) { return Rec(a.idx).score > Rec(b.idx).score; });
     std::stable_sort(prefix.begin(), prefix.end(),
-        [](const Hit& a, const Hit& b)
+        [this](const Hit& a, const Hit& b)
         {
             if (a.plen != b.plen) return a.plen < b.plen;
-            return a.e->score > b.e->score;
+            return Rec(a.idx).score > Rec(b.idx).score;
         });
 
     for (const Hit& h : exact)
     {
-        out.push_back(*h.e);
-        out.back().inLen = norm.size();         // 正好对上整个输入:记下"用掉了全部字母"(见 TextService 的 LearnChoice)
+        out.push_back(MakeEntry(h.idx, norm.size()));   // 正好对上整个输入:inLen 记下"用掉了全部字母"
     }
     for (const Hit& h : prefix)
     {
         if (out.size() >= maxOut)
             break;
-        out.push_back(*h.e);
+        out.push_back(MakeEntry(h.idx));
     }
 
     // ---- 4b) 单字候选:输入开头几个音节的单字也列进来 ----
@@ -830,7 +738,7 @@ void Dictionary::Lookup(const wchar_t* input,
     //     剩下的字母留在组合串里继续打(见 TextService 的 PartialRest)。
     if (out.size() < maxOut)
     {
-        struct Single { const DictEntry* e; size_t len; };  // 单字词条 + 它对应输入开头几个字母
+        struct Single { uint32_t idx; size_t len; };  // 单字词条 + 它对应输入开头几个字母
         std::vector<Single> singles;
         const size_t kLeadCap = 6;             // 开头最多按 6 个字母算(约 1~2 个音节)
         const size_t maxLead = norm.size() < kLeadCap ? norm.size() : kLeadCap;
@@ -841,40 +749,49 @@ void Dictionary::Lookup(const wchar_t* input,
             const std::string headPool = Canon(head, FuzzyRules::AllOn());
             const std::string headWant = fuzzy ? Canon(head, fz) : head;
 
-            auto lo = std::lower_bound(byCanon_.begin(), byCanon_.end(), headPool,
-                [](const DictEntry* e, const std::string& k) { return e->ckey < k; });
-            for (auto it = lo; it != byCanon_.end(); ++it)
+            auto lo = std::lower_bound(CanonBegin(), CanonEnd(), headPool,
+                [this](uint32_t idx, const std::string& k)
+                { return std::strcmp(AStr(Rec(idx).ckeyOff), k.c_str()) < 0; });
+            for (const uint32_t* it = lo; it != CanonEnd(); ++it)
             {
-                const DictEntry* e = *it;
-                if (e->ckey != headPool)
+                const uint32_t idx = *it;
+                const jyutdict::Record& r = Rec(idx);
+                if (std::strcmp(AStr(r.ckeyOff), headPool.c_str()) != 0)
                     break;                     // 归一键相等的区间结束
 
-                const std::string tmp = fuzzy ? Canon(e->key, fz) : std::string();
-                const std::string& act = fuzzy ? tmp : e->key;
-                if (act != headWant)
+                std::string tmp;
+                const char* act = AStr(r.keyOff);
+                if (fuzzy)
+                {
+                    tmp = Canon(std::string(act), fz);
+                    act = tmp.c_str();
+                }
+                if (std::strcmp(act, headWant.c_str()) != 0)
                     continue;
-                if (e->word.size() != 1)       // 只要单字
+                // 只要单字。必须按码点判断:扩展 B 区粤字(𠮶/𨋢/𠸏)在 UTF-16 里
+                // 是代理对、占 2 个 wchar_t,用 size() 会被误判成"两个字"而漏掉。
+                if (CodePointCount(WStr(r.wordOff)) != 1)
                     continue;
                 // 同一个字可能在几个长度上都对得上(如开了 aa 模糊时,"ma" 和 "maa" 都对得上"妈"):
                 // 先记最早对上的长度;之后遇到输入和词典拼写一模一样的长度,就改用它
                 const auto same = std::find_if(singles.begin(), singles.end(),
-                    [e](const Single& s) { return s.e == e; });
+                    [idx](const Single& s) { return s.idx == idx; });
                 if (same == singles.end())
-                    singles.push_back({ e, len });
-                else if (head == e->key)        // 拼写和输入完全一致的长度更准
+                    singles.push_back({ idx, len });
+                else if (std::strcmp(AStr(r.keyOff), head.c_str()) == 0)   // 拼写和输入完全一致的长度更准
                     same->len = len;
             }
         }
 
         // 常用的排前面
         std::stable_sort(singles.begin(), singles.end(),
-            [](const Single& a, const Single& b) { return a.e->score > b.e->score; });
+            [this](const Single& a, const Single& b)
+            { return Rec(a.idx).score > Rec(b.idx).score; });
         for (const Single& s : singles)
         {
             if (out.size() >= maxOut)
                 break;
-            out.push_back(*s.e);
-            out.back().inLen = s.len;         // 选它时用掉输入开头 len 个字母(见 TextService 的 PartialRest)
+            out.push_back(MakeEntry(s.idx, s.len));   // 选它时用掉输入开头 len 个字母(见 TextService 的 PartialRest)
         }
     }
 
@@ -976,8 +893,10 @@ void Dictionary::Lookup(const wchar_t* input,
     {
         std::vector<DictEntry> kept;
         kept.reserve(out.size());
+        // 字数按码点比较:typedChars 来自 BuildSentence,也是码点数,两边口径一致;
+        // 含扩展 B 区字的候选(如 "𠮶日")才不会被误放行或误过滤。
         for (DictEntry& e : out)
-            if (e.word.size() <= typedChars)
+            if (CodePointCount(e.word) <= typedChars)
                 kept.push_back(std::move(e));
         if (!kept.empty())
             out.swap(kept);

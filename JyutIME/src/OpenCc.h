@@ -24,7 +24,9 @@ public:
     // 全局单例(懒加载)
     static OpenCc& Instance();
 
-    // 确保词表已加载:DLL 里从内嵌资源读;测试程序可先调 LoadFromText 灌数据。
+    // 确保词表已加载。说明:JyutIME.rc 已移除 OpenCC RCDATA(运行期不用),
+// 所以 DLL 里调用 EnsureLoaded 会返回 false;打包工具/测试程序应先调用
+// LoadFromText 从 opencc\ 文本文件灌好词表,再调用词典构建接口。
     bool EnsureLoaded();
 
     // 直接从内存里的词典文本加载(测试用)。先加载词组表,后加载单字表。

@@ -1,9 +1,13 @@
 /*==============================================================================
  * JyutIME.rc —— 资源脚本
  *
- *   1) 把词典 jyutping.dict.yaml 以 RCDATA 形式内嵌进 DLL(单文件部署);
- *   2) 输入法图标(注册表里 IconFile=JyutIME.dll、IconIndex=0,系统显示它);
- *   3) 版本信息(只用 ASCII,避免 rc.exe 的代码页问题)。
+ *   1) 词典不内嵌进 DLL:jyutping.dict.yaml 由 tools\dictpack 在构建期
+ *      编译成 jyutping.dict.bin,与 DLL 同目录存放,运行期只读映射;
+ *   2) OpenCC 繁->简词表只在打包工具/测试里从 opencc\ 文本文件读取并用来
+ *      生成 .bin 中的简体字段,运行期不再加载;因此这里不再把 TSPhrases.txt /
+ *      TSCharacters.txt 以 RCDATA 嵌进 DLL(省掉约 114KB 无用资源);
+ *   3) 输入法图标(注册表里 IconFile=JyutIME.dll、IconIndex=0,系统显示它);
+ *   4) 版本信息(只用 ASCII,避免 rc.exe 的代码页问题)。
  *============================================================================*/
 
 #include "src/resource.h"
@@ -11,13 +15,6 @@
 
 // ---- 输入法图标(系统语言设置、语言栏等处显示) ----
 IDI_JYUTIME ICON "res\\JyutIME.ico"
-
-// ---- 内嵌词典 ----
-IDR_DICT RCDATA "jyutping.dict.yaml"
-
-// ---- 内嵌 OpenCC 繁->简词表(词表数据在 opencc\ 文件夹里,更新后重新生成即可) ----
-IDR_OC_PHRASES RCDATA "..\\opencc\\TSPhrases.txt"
-IDR_OC_CHARS   RCDATA "..\\opencc\\TSCharacters.txt"
 
 // ---- 版本信息 ----
 VS_VERSION_INFO VERSIONINFO

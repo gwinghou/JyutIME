@@ -4,10 +4,9 @@
 
 #pragma once
 
-// 内嵌词典(RCDATA 资源)
-#define IDR_DICT        101   // 粤拼词典 jyutping.dict.yaml
-
-// 内嵌 OpenCC 繁->简词表(来自 opencc\ 文件夹)
+// OpenCC 繁->简词表 ID。JyutIME.rc 已不再把词表 RCDATA 嵌进 DLL(运行期
+// 只用 .bin 里打包好的简体字段);保留 ID 定义是因为 OpenCc.cpp 的
+// EnsureLoaded 资源加载代码和测试/工具仍然引用这两个符号。
 #define IDR_OC_PHRASES  102   // opencc\TSPhrases.txt
 #define IDR_OC_CHARS    103   // opencc\TSCharacters.txt
 

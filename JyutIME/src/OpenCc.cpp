@@ -32,7 +32,10 @@ bool OpenCc::EnsureLoaded()
     if (loaded_)
         return true;
 
-    // 词表在编译时从 opencc\ 文件夹内嵌进 DLL(见 JyutIME.rc)
+    // 词表原本从 opencc\ 文件夹以 RCDATA 内嵌进 DLL;现在 .bin 打包时已经
+    // 算好简体字段,运行期不再使用 OpenCC,JyutIME.rc 已移除这两个资源。
+    // 这里保留资源加载逻辑仅兼容可能内嵌了资源的旧构建/测试环境,
+    // 正常路径下找不到资源会返回 false;测试/工具请先调用 LoadFromText。
     struct { int id; } files[] = { { IDR_OC_PHRASES }, { IDR_OC_CHARS } };
     for (const auto& f : files)
     {
